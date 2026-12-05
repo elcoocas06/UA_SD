@@ -1,7 +1,7 @@
 # ==================================================================================================
 # WM_Registry: servidor REST donde las estaciones de riego se dan de alta y de baja
 #
-# Uso:  python WM_Registry.py 
+# Uso:  python WM_Registry.py [puerto]
 #
 # Variables de entorno:
 #   REGISTRY_CENTRAL_KEY  (OBLIGATORIA) clave compartida con WM_Central. Solo quien la conozca puede
@@ -22,13 +22,16 @@
 #       PUT (modificar / publicar clave de Central) 
 #       DELETE (baja)
 #
-# Idea general (RSA):
+# Idea general (RSA + token):
 #   - Cada estación genera en su máquina un par de claves RSA. La PRIVADA no sale nunca de la estación.
-#   - Al darse de alta envía aquí su clave PÚBLICA, junto con su ID y su ubicación. El Registry la guarda.
+#   - Al darse de alta envía aquí su clave PÚBLICA, junto con su ID y su ubicación. El Registry la guarda y le
+#     devuelve un TOKEN (su credencial). El token CADUCA (WM_TOKEN_TTL) y aquí solo se guarda su hash.
 #   - Central publica aquí su propia clave pública. Así las estaciones saben con qué clave comprobar que
 #     hablan con la Central auténtica (el canal HTTPS garantiza que esa clave viene del Registry).
-#   - Cuando una estación se autentica en Central, esta le pide al Registry la clave pública de esa
-#     estación y comprueba con ella la firma. El Registry nunca ve ninguna clave privada.
+#   - Para autenticarse en Central, la estación le manda su token (cifrado con la clave pública de Central) y una firma
+#     RSA. Central le pregunta al Registry si el token es el de esa estación y no ha caducado (POST .../verificar).
+#   - Si el token caduca, la estación consigue uno nuevo AUTENTICÁNDOSE AQUÍ con su clave privada (reto + firma).
+#     El Registry nunca ve ninguna clave privada.
 #
 # API (todo en JSON):
 #   POST   /stations                   {"id", "ubicacion", "clave_publica": {"n": hex, "e": hex}}
@@ -37,19 +40,21 @@
 #                                      -> 409 si el ID ya está registrado, 400 si los datos no son válidos
 #   GET    /stations/<id>              cabecera X-Token -> 200 {"id", "ubicacion", "fecha_alta", "token_expira"}
 #   POST   /stations/<id>/token        cabecera X-Token (aún vigente) -> 200 {"token", "token_expira"}: token NUEVO, el anterior deja de valer
-#                                      (o cabecera X-Central-Key: Central reemite el token de una estación cuyo token ya caducó)
+#                                      (sin X-Token: cuerpo {"firma": hex} = firma RSA del reto; ver siguiente ruta)
+#   POST   /stations/<id>/reto         -> 200 {"nonce": hex}: número aleatorio de un solo uso (vale 30 s). La estación
+#                                         firma  "TOKEN|<id>|<nonce>"  con su clave privada y la manda a POST .../token
 #   PUT    /stations/<id>              cabecera X-Token, cuerpo {"ubicacion"?, "clave_publica"?} -> 200
 #                                      (cambiar de ubicación o renovar el par de claves RSA)
 #   DELETE /stations/<id>              cabecera X-Token -> 200 {"baja": true}
-#   GET    /stations/<id>/clave_publica   cabecera X-Central-Key (solo Central)
-#                                      -> 200 {"id", "ubicacion", "clave_publica"} | 404 si no está registrada
+#   POST   /stations/<id>/verificar    cabecera X-Central-Key (solo Central), cuerpo {"token"}
+#                                      -> 200 {"id", "ubicacion", "clave_publica"} | 404 no registrada
+#                                         | 401 {"motivo": "TOKEN_CADUCADO" | "TOKEN_INCORRECTO"}
 #   PUT    /central/clave_publica      cabecera X-Central-Key, cuerpo {"clave_publica": {...}} -> 200
 #   GET    /central/clave_publica      (pública) -> 200 {"clave_publica": {...}} | 404 si Central aún no la ha publicado
 #   GET    /health                     -> 200 {"estado": "ok"}
 #
 # Caducidad del token: cada token vale WM_TOKEN_TTL segundos (por defecto 86400 = 24 h). Con un token caducado
-# GET/PUT/DELETE/POST-token responden 401 {"motivo": "TOKEN_CADUCADO"}. La autenticación en Central NO usa el token
-# (usa las firmas RSA), así que una estación con el token caducado puede seguir autenticándose.
+# GET/PUT/DELETE/POST-token responden 401 {"motivo": "TOKEN_CADUCADO"} y Central deniega la autenticación.
 # ==================================================================================================
 
 import json        
@@ -62,6 +67,8 @@ import hmac        # compare_digest: comparar el token y la clave de Central sin
 import re          # expresión regular que valida el formato del ID de la estación
 import ssl         # envolver el socket en TLS para servir HTTPS con un certificado propio (opcional)   
 import secrets     # generar el token aleatorio y criptográficamente seguro que se entrega en el alta   
+import hashlib     # SHA-256: del token solo se guarda su hash, nunca el token en claro
+import rsa_cod  # nuestro RSA: aquí solo se usa para VERIFICAR la firma con la que una estación pide un token nuevo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor HTTP: el handler atiende cada petición y ThreadingHTTPServer usa un hilo por cliente
 
 DB_FILE = os.environ.get("WM_REGISTRY_DB", "registry.db")
@@ -74,7 +81,12 @@ ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_CUERPO = 8192                                      # bytes máximos para una petición
 SEPARADORES = "#;|"
 
+RETO_VALIDO = 30                                       # segundos que vale un reto (nonce) para pedir un token nuevo con firma RSA
+MAX_RETOS = 1000                                       # tope de retos pendientes (evita llenar la memoria)
+
 lock_db = threading.Lock()                             # protege el acceso a SQLite
+retos = {}                                             # ws_id -> (nonce, instante en que caduca). Cada reto se usa UNA vez
+lock_retos = threading.Lock()
 
 
 
@@ -84,6 +96,19 @@ lock_db = threading.Lock()                             # protege el acceso a SQL
 def registrar_evento(evento, ip, ws_id="-", detalle=""):
     print(json.dumps({"fecha": time.strftime("%Y-%m-%d %H:%M:%S"), "evento": evento,
                       "ip": ip, "estacion": ws_id, "detalle": detalle}, ensure_ascii=False), flush=True)
+
+
+# Hash SHA-256 del token: en la BD solo se guarda esto, así que quien robe la BD no puede usar los tokens.
+def hash_token(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+# Compara el token recibido con el hash guardado y mira su caducidad: "OK", "CADUCADO" o "INCORRECTO".
+def estado_token(enviado, hash_guardado, expira):
+    # compare_digest compara en tiempo constante: no se puede deducir el token por lo que tarda en responder
+    if not hmac.compare_digest(hash_token(enviado).encode(), str(hash_guardado).encode()):
+        return "INCORRECTO"
+    return "CADUCADO" if int(expira or 0) <= time.time() else "OK"
 
 
 # Convierte un instante en segundos (epoch) al texto "AAAA-MM-DD HH:MM:SS" que se muestra en respuestas y logs.
@@ -180,21 +205,16 @@ class RegistryHandler(BaseHTTPRequestHandler):
 
     token_caducado = False                             # se pone a True si el token era el correcto pero ya caducó
 
-    # Comprueba que X-Token coincide con el token guardado de esa estación y que no ha caducado; devuelve su fila o None.
+    # Comprueba que X-Token es el token guardado de esa estación y que no ha caducado; devuelve su fila o None.
     def token_valido(self, ws_id):
         self.token_caducado = False
         filas = db_ejecutar("SELECT ubicacion, token, fecha_alta, token_expira FROM estaciones WHERE id = ?", (ws_id,), leer=True)
         if not filas:
             return None
-        enviado = self.headers.get("X-Token", "")
-        # compare_digest compara en tiempo constante: no se puede deducir el token por lo que tarda en responder
-        if not hmac.compare_digest(enviado.encode(), filas[0][1].encode()):
-            return None
-        # el token es el correcto: se mira si sigue dentro de su plazo de validez
-        if int(filas[0][3] or 0) <= time.time():
+        estado = estado_token(self.headers.get("X-Token", ""), filas[0][1], filas[0][3])
+        if estado == "CADUCADO":                           # era el token correcto pero ya pasó su plazo
             self.token_caducado = True
-            return None
-        return filas[0]
+        return filas[0] if estado == "OK" else None
 
     # Responde 401 cuando el token no vale, distinguiendo "caducado" de "no existe o incorrecto", y lo deja en el log.
     def rechazar_token(self, evento, ws_id):
@@ -229,6 +249,12 @@ class RegistryHandler(BaseHTTPRequestHandler):
         if len(partes) == 3 and partes[0] == "stations" and partes[2] == "token":
             self.renovar_token(partes[1])                  # POST /stations/<id>/token: token nuevo
             return
+        if len(partes) == 3 and partes[0] == "stations" and partes[2] == "reto":
+            self.dar_reto(partes[1])                       # POST /stations/<id>/reto: nonce que la estación debe firmar
+            return
+        if len(partes) == 3 and partes[0] == "stations" and partes[2] == "verificar":
+            self.verificar_estacion(partes[1])             # POST /stations/<id>/verificar: solo Central (token + clave pública)
+            return
         if self.path != "/stations":
             self.responder(404, {"error": "ruta no encontrada"})
             return
@@ -251,7 +277,7 @@ class RegistryHandler(BaseHTTPRequestHandler):
 
         try:
             db_ejecutar("INSERT INTO estaciones VALUES (?, ?, ?, ?, ?, ?)",
-                        (ws_id, ubicacion, clave_publica, token, time.strftime("%Y-%m-%d %H:%M:%S"), expira))
+                        (ws_id, ubicacion, clave_publica, hash_token(token), time.strftime("%Y-%m-%d %H:%M:%S"), expira))
         except sqlite3.IntegrityError:                     # el ID es clave primaria: si ya existe, la BD lo rechaza -> 409
             registrar_evento("ALTA_RECHAZADA", self.ip(), ws_id, "ya estaba registrada")
             self.responder(409, {"error": f"la estación {ws_id} ya está registrada"})
@@ -261,36 +287,92 @@ class RegistryHandler(BaseHTTPRequestHandler):
         self.responder(201, {"id": ws_id, "ubicacion": ubicacion, "token": token, "token_expira": texto_fecha(expira),
                                 "clave_publica_central": self.clave_central_guardada()})
 
-    # Emite un token nuevo para una estación (el anterior deja de valer): con su token vigente, o con la clave de Central.
+    # Emite un token nuevo para una estación (el anterior deja de valer): con su token vigente o con una firma RSA del reto.
     def renovar_token(self, ws_id):
         if not ID_VALIDO.match(ws_id):
             self.responder(404, {"error": "ruta no encontrada"})
             return
-        if self.headers.get("X-Central-Key") is not None:
-            # camino de Central: sirve para estaciones cuyo token ya caducó (no hay otra forma de recuperarlo)
-            if not self.es_central():
-                return
-            if not db_ejecutar("SELECT id FROM estaciones WHERE id = ?", (ws_id,), leer=True):
-                self.responder(404, {"error": f"la estación {ws_id} no está registrada"})
-                return
-            quien = "reemitido por Central"
-        else:
+        if self.headers.get("X-Token") is not None:
             # camino normal: la estación demuestra que tiene un token todavía vigente
             if self.token_valido(ws_id) is None:
                 self.rechazar_token("RENOVACION_RECHAZADA", ws_id)
                 return
-            quien = "renovado por la estación"
+            quien = "renovado con su token"
+        else:
+            # token caducado o perdido: la estación se autentica AQUÍ demostrando que tiene su clave privada RSA
+            if not self.firma_del_reto_valida(ws_id):
+                return
+            quien = "renovado con firma RSA"
         token = secrets.token_urlsafe(32)
         expira = int(time.time()) + TOKEN_TTL
-        db_ejecutar("UPDATE estaciones SET token = ?, token_expira = ? WHERE id = ?", (token, expira, ws_id))
+        db_ejecutar("UPDATE estaciones SET token = ?, token_expira = ? WHERE id = ?", (hash_token(token), expira, ws_id))
         registrar_evento("TOKEN_RENOVADO", self.ip(), ws_id, f"{quien}; caduca {texto_fecha(expira)}")
         self.responder(200, {"id": ws_id, "token": token, "token_expira": texto_fecha(expira)})
 
+    # Da a una estación registrada un número aleatorio de un solo uso (reto) para que lo firme con su clave privada.
+    def dar_reto(self, ws_id):
+        if not ID_VALIDO.match(ws_id) or not db_ejecutar("SELECT id FROM estaciones WHERE id = ?", (ws_id,), leer=True):
+            self.responder(404, {"error": f"la estación {ws_id} no está registrada"})
+            return
+        nonce = secrets.token_hex(16)
+        ahora = time.time()
+        with lock_retos:
+            for k in [k for k, (_, caduca) in retos.items() if caduca <= ahora]:   # se tiran los retos caducados
+                del retos[k]
+            if len(retos) >= MAX_RETOS:
+                self.responder(503, {"error": "demasiados retos pendientes, inténtalo en unos segundos"})
+                return
+            retos[ws_id] = (nonce, ahora + RETO_VALIDO)    # un reto nuevo sustituye al anterior de esa estación
+        self.responder(200, {"nonce": nonce})
+
+    # Comprueba la firma RSA del reto con la clave pública guardada. Si no es válida responde 401 y devuelve False.
+    def firma_del_reto_valida(self, ws_id):
+        datos = self.leer_json()
+        if datos is None:
+            return False
+        with lock_retos:
+            reto = retos.pop(ws_id, None)                  # pop: el reto sirve UNA sola vez (anti-replay)
+        filas = db_ejecutar("SELECT clave_publica FROM estaciones WHERE id = ?", (ws_id,), leer=True)
+        valida = False
+        if reto is not None and reto[1] > time.time() and filas:
+            try:
+                pub = rsa_cod.publica_de_json(json.loads(filas[0][0]))
+                firma = bytes.fromhex(str(datos.get("firma", "")))
+                valida = rsa_cod.verificar(pub, f"TOKEN|{ws_id}|{reto[0]}".encode(), firma)
+            except (ValueError, rsa_cod.ErrorRSA):
+                valida = False
+        if not valida:
+            registrar_evento("RENOVACION_RECHAZADA", self.ip(), ws_id, "firma del reto no válida o reto caducado")
+            self.responder(401, {"error": "firma no válida o reto caducado"})
+        return valida
+
+    # Para Central: comprueba el token de una estación (existe, es el suyo y no ha caducado) y le da su clave pública.
+    def verificar_estacion(self, ws_id):
+        if not self.es_central():
+            return
+        datos = self.leer_json()
+        if datos is None:
+            return
+        # solo se consulta la BD si el ID tiene un formato válido; si no, se trata como "no registrada"
+        filas = db_ejecutar("SELECT ubicacion, clave_publica, token, token_expira FROM estaciones WHERE id = ?", (ws_id,), leer=True) \
+            if ID_VALIDO.match(ws_id) else []
+        if not filas:
+            registrar_evento("VERIFICACION_RECHAZADA", self.ip(), ws_id, "NO_REGISTRADA")
+            self.responder(404, {"registrada": False})
+            return
+        estado = estado_token(str(datos.get("token", "")), filas[0][2], filas[0][3])
+        if estado != "OK":
+            registrar_evento("VERIFICACION_RECHAZADA", self.ip(), ws_id, f"TOKEN_{estado}")
+            self.responder(401, {"error": f"token {estado.lower()}", "motivo": f"TOKEN_{estado}"})
+            return
+        registrar_evento("VERIFICACION_OK", self.ip(), ws_id)
+        self.responder(200, {"id": ws_id, "ubicacion": filas[0][0], "clave_publica": json.loads(filas[0][1])})
+
     #  GET 
 
-    # Reparte las consultas según la ruta: salud, clave de Central, clave pública de una estación (solo Central) o datos de una estación (con token).
+    # Reparte las consultas según la ruta: salud, clave pública de Central o datos de una estación (con token).
     def do_GET(self):
-        # se parte la ruta en trozos: /stations/WS-01/clave_publica -> ["stations", "WS-01", "clave_publica"]
+        # se parte la ruta en trozos: /stations/WS-01 -> ["stations", "WS-01"]
         partes = self.path.strip("/").split("/")
         if self.path == "/health":
             self.responder(200, {"estado": "ok"})
@@ -300,8 +382,6 @@ class RegistryHandler(BaseHTTPRequestHandler):
                 self.responder(404, {"error": "Central todavía no ha publicado su clave pública"})
             else:
                 self.responder(200, {"clave_publica": clave})
-        elif len(partes) == 3 and partes[0] == "stations" and partes[2] == "clave_publica":
-            self.clave_de_estacion(partes[1])
         elif len(partes) == 2 and partes[0] == "stations":
             ws_id = partes[1]
             fila = self.token_valido(ws_id) if ID_VALIDO.match(ws_id) else None
@@ -311,21 +391,6 @@ class RegistryHandler(BaseHTTPRequestHandler):
                 self.responder(200, {"id": ws_id, "ubicacion": fila[0], "fecha_alta": fila[2], "token_expira": texto_fecha(fila[3])})
         else:
             self.responder(404, {"error": "ruta no encontrada"})
-
-    # Entrega a Central la clave pública de una estación (para que compruebe su firma); 404 si no está registrada.
-    def clave_de_estacion(self, ws_id):
-        # Solo para WM_Central: devuelve la clave pública de una estación para comprobar su firma
-        if not self.es_central():
-            return
-        # solo se consulta la BD si el ID tiene un formato válido; si no, se trata como "no registrada"
-        filas = db_ejecutar("SELECT ubicacion, clave_publica FROM estaciones WHERE id = ?", (ws_id,), leer=True) \
-            if ID_VALIDO.match(ws_id) else []
-        if not filas:
-            registrar_evento("CLAVE_NO_REGISTRADA", self.ip(), ws_id, "NO_REGISTRADA")
-            self.responder(404, {"registrada": False})
-            return
-        registrar_evento("CLAVE_CONSULTADA", self.ip(), ws_id)
-        self.responder(200, {"id": ws_id, "ubicacion": filas[0][0], "clave_publica": json.loads(filas[0][1])})
 
     # PUT 
 
