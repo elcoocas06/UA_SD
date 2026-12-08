@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="es">
+
+<head>
+    <meta charset="utf-8">
+    <title>WaterManagement</title>
+    <style>
+        body { font-family: Segoe UI, Arial, sans-serif; background: #10202b; color: #e8eef2; margin: 20px; }
+        h1 { font-size: 22px; margin: 0 0 4px; }
+        table { border-collapse: collapse; width: 100%; margin-bottom: 14px; }
+        th, td { padding: 8px 10px; border-bottom: 1px solid #2c4252; text-align: left; }
+        th { color: #8fa6b5; font-weight: 600; }
+        pre { background: #0a141b; padding: 10px; border-radius: 6px; font-size: 12px; line-height: 1.5; height: 150px; overflow: auto; }
+        #errores { color: #ff6b6b; font-weight: bold; }
+        .verde { background: #2e7d32; } .rojo { background: #c62828; }
+        .naranja { background: #ef6c00; } .gris { background: #757575; }
+    </style>
+</head>
+
+<body>
+    <h1>WaterManagement · Panel de control</h1>
+    <p id="errores"></p>
+
+    <h2>Estaciones (WS)</h2>
+    <table>
+        <thead><tr><th>ID</th><th>Ubicacion</th><th>Estado</th><th>Caudal (L/min)</th><th>Volumen (L)</th><th>Operario</th><th>Clima</th><th>Alerta</th></tr></thead>
+        <tbody id="estaciones"></tbody>
+    </table>
+
+    <h2>Riegos en curso</h2>
+    <table>
+        <thead><tr><th>WS</th><th>Operario</th><th>Caudal (L/min)</th><th>Volumen (L)</th></tr></thead>
+        <tbody id="riegos"></tbody>
+    </table>
+
+    <h2>Operarios (FO)</h2>
+    <table>
+        <thead><tr><th>ID</th></tr></thead>
+        <tbody id="operarios"></tbody>
+    </table>
+
+    <h2>Mensajes de WM_Central</h2>
+    <pre id="mensajes_central"></pre>
+
+    <h2>Mensajes de WM_W (clima)</h2>
+    <pre id="mensajes_clima"></pre>
+    
+    <script src="app.js"></script>
+</body>
+</html>
