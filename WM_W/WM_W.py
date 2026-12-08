@@ -13,7 +13,7 @@ import requests
 
 url_openweather = "https://api.openweathermap.org/data/2.5/weather"
 periodo = 4
-timeout_http = 3 
+timeout_http = 5 
 api_key = None
 api_central = None
 fichero_ciudades = "localizacion/ciudades.json"
@@ -105,8 +105,9 @@ def ciclo():
         if ciudad not in cache:
             try:
                 cache[ciudad] = consultar_clima(ciudad)
-            except (requests.RequestException, ValueError) as e:
-                print(f"[ERROR] Imposible acceder al clima de {ciudad} ({e})")
+            except (requests.RequestException):
+                cache[ciudad] = "conexion con OpenWeatehr no disponible"
+            except ValueError as e:
                 cache[ciudad] = str(e)
 
         temp = cache[ciudad]
