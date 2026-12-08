@@ -1,2 +1,4 @@
 # Cliente de Kafka para Python (2.0.3 o posterior: las anteriores no funcionan con Python 3.12)
 kafka-python>=2.0.3,<3
+# Cifrado simétrico (Fernet) de los mensajes de Kafka
+cryptography>=42
