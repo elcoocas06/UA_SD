@@ -1,7 +1,7 @@
-import socket 
-import threading
-import sys
-import time
+import socket                       # sockets TCP: servidor al que se conectan los Monitor
+import threading                    # un hilo por cada Monitor y cerrojos para el estado compartido
+import sys                          # leer los argumentos de la línea de comandos
+import time                         # pausas, marcas de hora y tiempos de espera
 import sqlite3                  # base de datos SQLite
 import os                       # variables de entorno (Railway)
 import uuid                     # identificador único de consumidor Kafka
@@ -10,9 +10,20 @@ from collections import deque   # lista con tamaño máximo (para los mensajes d
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor web del panel
 from urllib.parse import parse_qs                                      # leer formularios web
  
-from kafka import KafkaProducer, KafkaConsumer
-from kafka.admin import KafkaAdminClient, NewTopic
-from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError
+from kafka import KafkaProducer, KafkaConsumer   # enviar órdenes a los Engine y leer sus eventos y las peticiones de los operarios
+from kafka.admin import KafkaAdminClient, NewTopic   # crear los topics de Kafka si no existen
+from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError   # errores que se esperan: broker aún no disponible o topic ya creado
+
+# RELEASE 2: seguridad (claves por estación, verificación con el Registry y cifrado de Kafka)
+from seguridad import GestorClaves, ErrorSeguridad, MensajeIlegible   # claves por estación, autenticación RSA y cifrado; MensajeIlegible = mensaje que no se puede descifrar
+
+# Auditoría: la implementa auditoria.py (otro módulo). Si todavía no existe, no se hace nada.
+# Firma acordada: auditar(accion, quien, origen, descripcion)
+try:
+    from auditoria import auditar
+except ImportError:
+    def auditar(accion, quien, origen, descripcion=""):
+        pass
  
 ########## CONSTANTES ##########
  
@@ -41,6 +52,12 @@ DESCONECTADA = "DESCONECTADA"
  
 DURACION_POR_DEFECTO = 20
 DB_FILE = os.environ.get("WM_DB", "wm_central.db")     # en Railway: ruta dentro de un volumen
+
+# RELEASE 2: dónde está el Registry y la clave compartida con él (variables de entorno)
+REGISTRY_URL = os.environ.get("REGISTRY_URL", "")                # p. ej. https://wm-registry.up.railway.app
+REGISTRY_CENTRAL_KEY = os.environ.get("REGISTRY_CENTRAL_KEY", "")
+# Fichero con el par de claves RSA de Central. Por defecto junto a la base de datos (en Railway: dentro del volumen)
+RSA_FILE = os.environ.get("WM_CENTRAL_RSA") or os.path.join(os.path.dirname(DB_FILE), "central_rsa.json")
 OPERARIOS_INICIALES = [("FO-01", "Operario 1"), ("FO-02", "Operario 2"), ("FO-03", "Operario 3"),
                        ("FO-04", "Operario 4"), ("FO-05", "Operario 5")]
 
@@ -58,7 +75,8 @@ MOTIVOS_END = {"TIEMPO": "tiempo límite alcanzado",
                "MONITOR_CAIDO": "el Monitor de la estación se ha caído",
                "RECUPERADO": "riego recuperado tras reiniciarse la estación",
                "SIN_DATOS": "la estación dejó de enviar datos",
-               "AVERIA": "avería detectada por el Monitor (fuga o Engine caído)"}   # CAMBIO
+               "AVERIA": "avería detectada por el Monitor (fuga o Engine caído)",   # CAMBIO
+               "CLAVE_REVOCADA": "clave de cifrado de la estación revocada por CENTRAL"}
  
 # Motivos con los que el Engine rechaza un START (mensaje REJECT)
 MOTIVOS_REJECT = {"AVERIA": "la estación tiene una avería",
@@ -129,6 +147,10 @@ def db_ejecutar(sql, params=(), leer=False):
             con.close()
  
  
+# [R2 · CLAVES] gestor de claves: RSA de Central, clave simétrica de cada estación, verificación y cifrado (seguridad.py)
+claves = GestorClaves(db_ejecutar, REGISTRY_URL, REGISTRY_CENTRAL_KEY, RSA_FILE)
+
+
 # Crea las tablas e inicializa los operarios
 def iniciar_db():
     db_ejecutar("CREATE TABLE IF NOT EXISTS operarios (id TEXT PRIMARY KEY, nombre TEXT)")
@@ -141,8 +163,9 @@ def iniciar_db():
         db_ejecutar("INSERT OR IGNORE INTO operarios VALUES (?, ?)", (id_op, nombre))
     for ws_id, ubicacion in ESTACIONES_INICIALES:                  
         db_ejecutar("INSERT OR IGNORE INTO estaciones VALUES (?, ?, 'ACTIVA')", (ws_id, ubicacion))
- 
- 
+    claves.iniciar(log)         # RELEASE 2: tabla de claves, carga de las ya guardadas y claves RSA de Central
+
+
 # Comprobar si un operario está registrado
 def operario_existe(id_op):
     return len(db_ejecutar("SELECT id FROM operarios WHERE id = ?", (id_op,), leer=True)) > 0
@@ -156,6 +179,9 @@ def nueva_estacion(ws_id, ubicacion):
             "conn": None,            # socket de ese Monitor
             "monitor": "WAIT",       # último estado del Monitor: WAIT (sin Engine) / OK / KO (avería)
             "bloqueada": False,      # CENTRAL la ha puesto fuera de servicio
+            "revocada": False,       # RELEASE 2: su clave de cifrado ha sido revocada (fuera de servicio hasta reautenticar)
+            "incidencia": None,      # RELEASE 2: None, o "kafka"/"monitor" si sus mensajes por ese canal no se pueden descifrar
+                                     #            (clave distinta en un extremo). Se quita sola cuando vuelven a entenderse
             "caudal": 0.0, "volumen": 0.0, "operario": "-",
             "riego_op": None,        # operario del riego en curso (None = no hay riego)
             "riego_inicio": None,
@@ -163,18 +189,23 @@ def nueva_estacion(ws_id, ubicacion):
             "pendiente": None}       # START enviado y sin confirmar: (operario, hora)
  
  
+# Al arrancar, carga de la BD las estaciones dadas de alta (con su bloqueo y revocación) y las marca DESCONECTADAS.
 def cargar_estaciones():
     # Al arrancar: cargamos de la BD las estaciones ya dadas de alta. Todas DESCONECTADAS
     # hasta que su Monitor conecte (no conocemos su estado real).
     for ws_id, ubicacion, estado in db_ejecutar("SELECT id, ubicacion, estado FROM estaciones", leer=True):
         estaciones[ws_id] = nueva_estacion(ws_id, ubicacion)
         estaciones[ws_id]["bloqueada"] = (estado == "BLOQUEADA")    # el bloqueo sobrevive a un reinicio
+        estaciones[ws_id]["revocada"] = claves.esta_revocada(ws_id)  # la revocación también
         log(f"[BD] Estación {ws_id} ({ubicacion}) cargada: DESCONECTADA hasta que conecte"
             f"{' (bloqueada)' if estado == 'BLOQUEADA' else ''}")
  
  
+# Calcula el estado que muestra el panel (FUERA DE SERVICIO si la clave está revocada, DESCONECTADA, FUGA, REGANDO...).
 def estado_visible(ws):
     # Calcula el estado que se muestra en el panel. Llamar SIEMPRE con lock_est cogido.
+    if ws["revocada"]:
+        return FUERA_SERVICIO          # RELEASE 2: sin clave de cifrado, fuera de servicio hasta reautenticar
     if not ws["conectado"] or ws["monitor"] == "WAIT":
         return DESCONECTADA            # sin Monitor, o el Engine todavía no ha conectado
     if ws["monitor"] == "KO":
@@ -222,9 +253,23 @@ def publicar(topic, texto):
         log(f"[KAFKA] No se ha podido enviar '{texto}' ({e})")
         return False
  
+# [R2 · CIFRADO DE KAFKA] cada orden se cifra con la clave Fernet de la estación destino (ALL = una por estación)
 def enviar_orden(texto):
-    # Orden de texto para los Engines
-    return publicar(TOPIC_ORDERS, texto)
+    # Orden de texto para los Engines. RELEASE 2: va CIFRADA con la clave de la estación destino
+    # (formato "<ID>#<cifrado>"). Una orden para ALL se envía una vez por estación, cada una con su clave.
+    campos = texto.split(SEP)
+    destino = campos[1] if len(campos) > 1 else ""
+    objetivos = claves.ids_con_clave() if destino == "ALL" else [destino]
+    enviado = False
+    for ws_id in objetivos:
+        try:
+            mensaje = claves.empaquetar(ws_id, texto)
+        except ErrorSeguridad as e:
+            log(f"[SEGURIDAD] Orden '{campos[0]}' no enviada a {ws_id}: {e}")
+            continue
+        if publicar(TOPIC_ORDERS, mensaje):
+            enviado = True
+    return enviado
  
  
 def avisar(operador, mensaje, texto_log=None):
@@ -284,6 +329,8 @@ def tratar_peticion(operador, ws_id, duracion):
             estado = estado_visible(ws)
             if estado != DISPONIBLE:
                 motivo = f"la estación no está disponible (estado: {estado})"
+            elif ws["incidencia"]:
+                motivo = "los mensajes con la estación no se pueden descifrar (clave de cifrado distinta)"
             elif ws["pendiente"] is not None or ws["riego_op"] is not None:
                 motivo = "la estación está atendiendo otra petición"
             else:
@@ -403,6 +450,7 @@ def tratar_data(p, reciente=True):
         f"STATUS{SEP}{operador}{SEP}{ws_id}{SEP}{caudal}{SEP}{litros:.2f}"
     )
  
+# Procesa el END de una estación: cierra el riego y envía el resumen al operario (también corrige riegos cortados por avería o clave revocada).
 def tratar_end(p):
     # END#id#operario#litros#segundos#motivo
 
@@ -429,7 +477,8 @@ def tratar_end(p):
             leer=True
         )
 
-        if filas and filas[0][1] == operador and filas[0][2] in ("AVERIA", "SIN_DATOS"):
+        # el riego ya se cerró por avería o clave revocada: este END trae el volumen real, así que se actualiza y se avisa al operario
+        if filas and filas[0][1] == operador and filas[0][2] in ("AVERIA", "SIN_DATOS", "CLAVE_REVOCADA"):
             db_ejecutar(
                 "UPDATE riegos SET duracion = ?, volumen = ?, motivo = ? WHERE id = ?",
                 (segundos, litros, motivo, filas[0][0])
@@ -481,6 +530,57 @@ def tratar_reject(p):
         f"la estación rechaza el riego ({MOTIVOS_REJECT.get(motivo, motivo)})"
     )
  
+# [R2 · INCIDENCIA] la estación manda mensajes que Central no puede descifrar (clave distinta en un extremo)
+def marcar_ilegible(ws_id, motivo, origen, reciente=True):
+    # Se marca la incidencia de esa estación y se avisa UNA vez (no en cada mensaje). Los mensajes antiguos que se leen
+    # al reiniciar Central no cuentan: solo los recientes.
+    if not reciente:
+        return
+    with lock_est:
+        ws = estaciones.get(ws_id)
+        if ws is None:
+            ws = None
+        else:
+            era = ws["incidencia"]
+            ws["incidencia"] = origen
+    if ws is None:                              # ID que no es de ninguna estación: se descarta y se deja constancia
+        log(f"[SEGURIDAD] Mensaje descartado de '{ws_id[:32]}' (estación desconocida): {motivo}")
+        auditar("EVENTO_DESCARTADO", ws_id[:32], origen, motivo)
+    elif not era:
+        log(f"[ERROR] Imposible conectar con {ws_id}. Mensajes no comprensibles ({motivo})")
+        auditar("MENSAJES_NO_COMPRENSIBLES", ws_id, origen, motivo)
+
+
+# [R2 · INCIDENCIA] llega un mensaje legible: si había incidencia por ese canal, se da por resuelta
+def marcar_legible(ws_id, origen):
+    with lock_est:
+        ws = estaciones.get(ws_id)
+        resuelta = ws is not None and ws["incidencia"] == origen
+        if resuelta:
+            ws["incidencia"] = None
+    if resuelta:
+        log(f"[SEGURIDAD] Comunicación con {ws_id} restablecida: los mensajes vuelven a ser comprensibles")
+        auditar("COMUNICACION_RESTABLECIDA", ws_id, origen, "los mensajes vuelven a descifrarse")
+
+
+# [R2 · CIFRADO DE KAFKA] descifra el evento de un Engine; si no se puede (sin clave, alterado) se descarta y se audita
+def tratar_evento_cifrado(texto, reciente=True):
+    # RELEASE 2: los eventos de los Engines llegan cifrados ("<ID>#<cifrado>"). Se descifran con la
+    # clave de esa estación y, si todo es correcto, se tratan igual que antes. Si no, se descartan.
+    ws_id = texto.split(SEP)[0][:32]
+    try:
+        plano = claves.desempaquetar_evento(texto)
+    except MensajeIlegible as e:                # clave distinta o mensaje alterado: incidencia de la estación
+        marcar_ilegible(ws_id, str(e), "kafka", reciente)
+        return
+    except ErrorSeguridad as e:
+        log(f"[SEGURIDAD] Evento descartado: {e}")
+        auditar("EVENTO_DESCARTADO", ws_id, "kafka", str(e))
+        return
+    marcar_legible(ws_id, "kafka")
+    tratar_evento(plano, reciente)
+
+
 def tratar_evento(texto, reciente=True):
     p = texto.split(SEP)
     tipo = p[0]
@@ -495,6 +595,8 @@ def tratar_evento(texto, reciente=True):
         tratar_end(p)
     elif tipo == "REJECT":
         tratar_reject(p)
+    elif tipo == "ALIVE":                       # ALIVE#id: latido del Engine. Que se haya podido descifrar ya es suficiente
+        pass
     else:
         log(f"[AVISO] Evento desconocido de un Engine: {texto}")
  
@@ -557,11 +659,25 @@ def hilo_estado():
         time.sleep(1)
  
  
+PERIODO_PING = 5    # segundos entre latidos (PING) de Central a cada Engine
+
+
 def hilo_vigilar():
-    # Cada segundo comprueba dos cosas:
+    # Cada segundo comprueba tres cosas:
     #  - Si una WS no ha respondido a un START a tiempo, se deniega el riego.
     #  - Si una WS que riega deja de enviar DATA, se da el riego por interrumpido.
+    #  - Cada PERIODO_PING segundos envía un PING cifrado a cada estación conectada con clave: así el Engine
+    #    detecta enseguida si ya no entiende a Central (clave distinta) sin esperar a la siguiente orden.
+    ultimo_ping = 0
     while True:
+        if time.time() - ultimo_ping >= PERIODO_PING:
+            ultimo_ping = time.time()
+            with lock_est:
+                destinos = [ws["id"] for ws in estaciones.values() if ws["conectado"] and not ws["revocada"]]
+            con_clave = claves.ids_con_clave()
+            for ws_id in destinos:
+                if ws_id in con_clave:
+                    enviar_orden(f"PING{SEP}{ws_id}")
         caducadas = []
         sin_datos = []
         with lock_est:
@@ -581,49 +697,105 @@ def hilo_vigilar():
  
 ########## LADO SERVIDOR: MONITORES (sockets) ##########
  
+# [R2 · AUTENTICACIÓN] un hilo por Monitor: handshake RSA (firmas mutuas) y después el STATUS periódico
 def handle_monitor(conn, addr):
     print(f"[NUEVA CONEXION] Monitor {addr} connected.")
     conn.settimeout(TIMEOUT_MONITOR)
     ws_id = None
     try:
-        # ---- 1) Registro / autenticación ----
+        # ---- 1) Autenticación con RSA (RELEASE 2): las dos partes se firman, ninguna clave privada viaja ----
+        #   Monitor -> Central:  HELLO#ID#Ubicación#nonce_m
+        #   Central -> Monitor:  CHALLENGE#nonce_c#firma_de_Central   (el Monitor comprueba que somos la Central auténtica)
+        #   Monitor -> Central:  PROOF#firma#token_cifrado            (el token del Registry va cifrado con la pública de Central;
+        #                                                              Central lo comprueba en el Registry y la firma con la pública de la estación)
+        #   Central -> Monitor:  OK#clave_cifrada#firma_de_Central    (clave simétrica cifrada con la pública de la estación)
+        #                        KO#MOTIVO#texto                      (NO_REGISTRADA, TOKEN_CADUCADO, TOKEN_INCORRECTO, FIRMA, REGISTRY, DUPLICADA)
+        # Después de OK, TODO lo que se dice por este socket (STATUS, FIN, respuestas) va cifrado con la clave de la estación.
+        # Los nonce son números aleatorios de un solo uso: una conversación grabada no sirve para otra sesión.
+        ip = addr[0]
         peticion = recibir(conn).split(SEP)
-        if peticion[0] != "REGISTER" or len(peticion) < 3 or not peticion[1].strip():
+        if (peticion[0] != "HELLO" or len(peticion) < 4 or not peticion[1].strip()
+                or not claves.nonce_valido(peticion[3])):
             send(conn, f"KO{SEP}registro incorrecto")
             return
-        nuevo_id, ubicacion = peticion[1].strip(), peticion[2]
+        nuevo_id, ubicacion, nonce_m = peticion[1].strip(), peticion[2], peticion[3]
+
+        nonce_c = claves.nuevo_nonce()
+        send(conn, f"CHALLENGE{SEP}{nonce_c}{SEP}{claves.firmar_reto(nuevo_id, nonce_m, nonce_c)}")
+        respuesta = recibir(conn).split(SEP)
+        if respuesta[0] != "PROOF" or len(respuesta) < 3:
+            send(conn, f"KO{SEP}registro incorrecto")
+            return
+        estado_auth, pub_estacion = claves.verificar_estacion(nuevo_id, nonce_m, nonce_c, respuesta[1], respuesta[2])
+        textos_denegacion = {
+            "NO_REGISTRADA": f"la estación {nuevo_id} no está registrada en el Registry",
+            "TOKEN_CADUCADO": "el token de la estación ha caducado: debe renovarlo en el Registry",
+            "TOKEN_INCORRECTO": "el token no es el de esta estación (o no lo ha enviado)",
+            "FIRMA": "la firma no es válida: la clave privada no corresponde a la clave pública registrada",
+            "REGISTRY": "no se puede verificar la identidad: el Registry no responde"}
+        es_nueva = False
  
         # CAMBIO (#3): autenticación con aceptación o denegación
         #  - KO#NO_REGISTRADA#texto: el ID no está dado de alta en CENTRAL (el Monitor termina)
         #  - KO#DUPLICADA#texto: ya hay un Monitor conectado con ese ID (el Monitor reintenta)
-        with lock_est:
-            ws = estaciones.get(nuevo_id)
-            if ws is None:
-                denegacion = f"NO_REGISTRADA{SEP}la estación {nuevo_id} no está dada de alta en CENTRAL"
-            elif ws["conectado"]:
-                denegacion = f"DUPLICADA{SEP}ya hay un Monitor conectado con el ID {nuevo_id}"
-            else:
-                denegacion = None
-                if ubicacion != "UNKNOWN":
-                    ws["ubicacion"] = ubicacion
-                ubicacion = ws["ubicacion"]
-                ws["conn"] = conn
-                ws["conectado"] = True
-                ws["monitor"] = "WAIT"
+        if estado_auth != "OK":
+            denegacion = f"{estado_auth}{SEP}{textos_denegacion.get(estado_auth, 'autenticación denegada')}"
+        else:
+            with lock_est:
+                ws = estaciones.get(nuevo_id)
+                if ws is None:
+                    # El Registry ha validado a la estación aunque Central no la conociera: alta automática
+                    ws = estaciones[nuevo_id] = nueva_estacion(nuevo_id, ubicacion)
+                    es_nueva = True
+                if ws["conectado"]:
+                    denegacion = f"DUPLICADA{SEP}ya hay un Monitor conectado con el ID {nuevo_id}"
+                else:
+                    denegacion = None
+                    if ubicacion != "UNKNOWN":
+                        ws["ubicacion"] = ubicacion
+                    ubicacion = ws["ubicacion"]
+                    ws["conn"] = conn
+                    ws["conectado"] = True
+                    ws["monitor"] = "WAIT"
+                    ws["revocada"] = False          # se ha autenticado de nuevo: vuelve a tener clave
+            if es_nueva:
+                db_ejecutar("INSERT OR IGNORE INTO estaciones VALUES (?, ?, 'ACTIVA')", (nuevo_id, ubicacion))
         if denegacion:
-            log(f"[REGISTRO DENEGADO] {nuevo_id}: {denegacion.split(SEP)[1]}")
+            motivo_ko, texto_ko = denegacion.split(SEP, 1)
+            log(f"[REGISTRO DENEGADO] {nuevo_id}: {texto_ko}")
+            auditar("AUTENTICACION_FALLIDA", nuevo_id, ip, f"{motivo_ko}: {texto_ko}")
             send(conn, f"KO{SEP}{denegacion}")
             return
         ws_id = nuevo_id
         db_ejecutar("UPDATE estaciones SET ubicacion = ? WHERE id = ?", (ubicacion, ws_id))
+        # Clave simétrica ÚNICA de esta estación (se crea la primera vez o tras una revocación). Se le envía
+        # cifrada con su clave pública RSA (solo su clave privada la abre) y firmada por Central
+        clave_ws = claves.obtener_o_crear(ws_id)
+        clave_sesion = clave_ws                     # con esta clave se cifra TODO el resto de este socket (aunque luego se revoque)
+        cifrada, firma = claves.clave_para_monitor(pub_estacion, ws_id, nonce_m, nonce_c, clave_ws)
+        send(conn, f"OK{SEP}{cifrada}{SEP}{firma}")
         log(f"[WS {ws_id}] Registro ACEPTADO ({ubicacion}). Monitor autenticado")
-        send(conn, "OK")
+        auditar("AUTENTICACION_OK", ws_id, ip, f"ubicación {ubicacion}")
  
         # ---- 2) Estado periódico del Monitor ----
         while True:
-            msg = recibir(conn).split(SEP)
+            try:
+                msg = claves.descifrar_sesion(clave_sesion, recibir(conn)).split(SEP)
+            except MensajeIlegible as e:
+                # No entendemos al Monitor: incidencia de la estación. Se sigue escuchando por si vuelve a entenderse.
+                marcar_ilegible(ws_id, str(e), "monitor")
+                send(conn, claves.cifrar_sesion(clave_sesion, f"KO{SEP}ILEGIBLE"))
+                continue
+            marcar_legible(ws_id, "monitor")
             if msg[0] == FIN:
                 print(f"[MONITOR] {ws_id} se despide (FIN)")
+                break
+            with lock_est:
+                revocada = ws["revocada"]
+            if revocada:
+                # RELEASE 2: la clave ha sido revocada. Se lo decimos al Monitor y cerramos: hasta que
+                # el operario de la estación se autentique de nuevo desde su menú, queda fuera de servicio
+                send(conn, claves.cifrar_sesion(clave_sesion, f"KO{SEP}REVOCADA{SEP}la clave de {ws_id} ha sido revocada por CENTRAL"))
                 break
             if msg[0] == "STATUS" and len(msg) >= 3 and msg[1] == ws_id:
                 with lock_est:
@@ -645,9 +817,9 @@ def handle_monitor(conn, addr):
                         reenviar = ws["bloqueada"]
                     if reenviar:
                         threading.Timer(3, enviar_orden, args=(f"BLOCK{SEP}{ws_id}",)).start()
-                send(conn, "OK")
+                send(conn, claves.cifrar_sesion(clave_sesion, "OK"))
             else:
-                send(conn, f"KO{SEP}mensaje desconocido")
+                send(conn, claves.cifrar_sesion(clave_sesion, f"KO{SEP}mensaje desconocido"))
  
     except (socket.timeout, ConnectionError, OSError, ValueError) as e:
         print(f"[MONITOR] Conexión con {ws_id or addr} terminada: {e}")
@@ -697,9 +869,10 @@ CLASES = {DISPONIBLE: "disp", REGANDO: "riego", FUGA: "fuga",
           FUERA_SERVICIO: "fuera", DESCONECTADA: "desc"}
  
  
+# Construye el HTML del panel de control con el estado de todas las estaciones.
 def generar_pagina():
     with lock_est:
-        filas = [(ws["id"], ws["ubicacion"], estado_visible(ws), ws["caudal"], ws["volumen"], ws["operario"])
+        filas = [(ws["id"], ws["ubicacion"], estado_visible(ws), ws["caudal"], ws["volumen"], ws["operario"], ws["incidencia"])
                  for ws in sorted(estaciones.values(), key=lambda w: w["id"])]
     conteo = {estado: 0 for estado in CLASES}
     for fila in filas:
@@ -708,9 +881,11 @@ def generar_pagina():
     resumen = "".join(f"<span class='{CLASES[e]}'>{n} {e.capitalize()}</span>" for e, n in conteo.items())
  
     cuerpo = ""
-    for ws_id, ubicacion, estado, caudal, volumen, operario in filas:
+    for ws_id, ubicacion, estado, caudal, volumen, operario, incidencia in filas:
         regando = estado == REGANDO
         texto_estado = "Fuera de Servicio" if estado == FUERA_SERVICIO else estado
+        if incidencia:                  # RELEASE 2: mensajes no comprensibles (clave de cifrado distinta en un extremo)
+            texto_estado += " · INCIDENCIA: mensajes no comprensibles"
         cuerpo += (f"<tr><td>{html.escape(ws_id)}</td><td>{html.escape(ubicacion)}</td>"
                    f"<td class='{CLASES[estado]}'>{texto_estado}</td>"
                    f"<td>{caudal if regando else '-'}</td><td>{volumen if regando else '-'}</td>"
@@ -719,7 +894,8 @@ def generar_pagina():
                    f"<input type='number' name='duracion' value='{DURACION_POR_DEFECTO}' min='1'> s "
                    f"<button name='accion' value='start'>Iniciar riego</button>"
                    f"<button name='accion' value='block'>Bloquear</button>"
-                   f"<button name='accion' value='activate'>Activar</button></form></td></tr>")
+                   f"<button name='accion' value='activate'>Activar</button>"
+                   f"<button name='accion' value='revocar'>Restaurar claves</button></form></td></tr>")
  
     return ("<!DOCTYPE html><html><head><meta charset='utf-8'><meta http-equiv='refresh' content='2'>"
             "<title>WM_Central</title><style>" + CSS + "</style></head><body>"
@@ -759,10 +935,33 @@ def dar_de_alta(ws_id, ubicacion):
     log(f"[ALTA] Estación {ws_id} ({ubicacion}) dada de alta. DESCONECTADA hasta que conecte")
  
  
+# [R2 · REVOCACIÓN] botón "Restaurar claves": borra la clave de la estación, corta su riego y la deja fuera de servicio
+def revocar_claves(ws_id):
+    # RELEASE 2: "Restaurar claves". Borra la clave de cifrado de UNA estación (por ejemplo, si se sospecha
+    # que se ha filtrado). La estación queda fuera de servicio y su Monitor tendrá que autenticarse de nuevo
+    # desde su menú para recibir una clave nueva.
+    with lock_est:
+        ws = estaciones.get(ws_id)
+        if ws is None:
+            log(f"[SEGURIDAD] No se pueden restaurar las claves de {ws_id}: la estación no existe")
+            return
+        ws["revocada"] = True
+    claves.revocar(ws_id)
+    log(f"[SEGURIDAD] Claves de {ws_id} REVOCADAS. La estación queda fuera de servicio hasta que se autentique de nuevo")
+    auditar("CLAVE_REVOCADA", "CENTRAL", "panel", f"estación {ws_id}")
+    cerrar_riego(ws_id, "CLAVE_REVOCADA")       # si estaba regando, el riego termina y se avisa al operario
+
+
+# Ejecuta una orden manual de Central (alta, start, bloquear, activar o revocar claves) sobre una o todas las estaciones.
 def ejecutar_accion(accion, ws_id, duracion, ubicacion=""):
     # Órdenes manuales de CENTRAL sobre una o todas las WS (punto 11 de la mecánica)
     todas = ws_id == "*"
-    if accion == "alta":                                            # CAMBIO (#3)
+    if accion == "revocar":                                         # RELEASE 2
+        if todas:
+            log("[SEGURIDAD] Restaurar claves se hace estación a estación")
+        else:
+            revocar_claves(ws_id)
+    elif accion == "alta":                                            # CAMBIO (#3)
         dar_de_alta(ws_id, ubicacion)
     elif accion == "start":
         with lock_est:
@@ -825,9 +1024,21 @@ if len(sys.argv) in (4, 5):
     else:
         PUERTO_WEB = int(os.environ.get("PUERTO_WEB", "8080"))
  
-    # Inicialización de la base de datos
-    iniciar_db()
+    # Inicialización de la base de datos (y de las claves RSA de Central)
+    try:
+        iniciar_db()
+    except ErrorSeguridad as e:
+        print(f"[ERROR] {e}")
+        sys.exit(1)
     cargar_estaciones()
+    if not REGISTRY_URL or not REGISTRY_CENTRAL_KEY:
+        log("[SEGURIDAD] Faltan REGISTRY_URL y/o REGISTRY_CENTRAL_KEY: ninguna estación podrá autenticarse")
+    else:
+        log(f"[SEGURIDAD] Las estaciones se verifican en el Registry {REGISTRY_URL}")
+        if not REGISTRY_URL.startswith("https://"):
+            log("[SEGURIDAD] AVISO: el Registry no usa HTTPS (solo es aceptable en pruebas locales)")
+        # Publica la clave pública RSA de Central en el Registry (reintenta hasta conseguirlo y la reenvía cada minuto)
+        threading.Thread(target=claves.publicar_en_segundo_plano, args=(log,), daemon=True).start()
     conectar_kafka()
     crear_topics()
  
@@ -836,7 +1047,7 @@ if len(sys.argv) in (4, 5):
                      args=(TOPIC_REQUESTS, f"wm-central-{uuid.uuid4()}", "latest", tratar_peticion_fo,
                            listo_peticiones, "peticiones de los operarios")).start()
     threading.Thread(target=hilo_consumidor, daemon=True,
-                     args=(TOPIC_EVENTS, "wm-central-eventos", "earliest", tratar_evento,
+                     args=(TOPIC_EVENTS, "wm-central-eventos", "earliest", tratar_evento_cifrado,
                            listo_eventos, "eventos de las estaciones")).start()
     listo_peticiones.wait()     # no seguimos hasta que Kafka esté listo para recibir
     listo_eventos.wait()
