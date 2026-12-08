@@ -1,0 +1,2 @@
+# Librería de criptografía: aquí solo se usa para VERIFICAR la firma RSA con la que una estación renueva su token
+cryptography>=42

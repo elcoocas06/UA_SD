@@ -1,0 +1,6 @@
+# Ficheros que NO se copian a la imagen
+registry.db*
+__pycache__/
+venv/
+*.log
+*.pem
