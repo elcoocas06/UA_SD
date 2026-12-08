@@ -1,20 +1,33 @@
-# Parte "cloud" en tu portátil (Kafka + WM_Central), para probar antes de Railway:
-#   docker compose up --build
+# Parte "cloud" en tu portátil (Kafka + Registry + WM_Central), para probar antes de Railway:
+#   REGISTRY_CENTRAL_KEY=una-clave-larga docker compose up --build
 # Los Monitores, Engines y FO se lanzan aparte con "docker run --network host"
+# (en local el Registry va por HTTP; en Railway va por HTTPS)
 services:
   kafka:
     build: ./kafka
     ports:
       - "9092:9092"             # EXTERNAL: para Engines y FO lanzados en el portátil
 
+  registry:
+    build: ./WM_Registry
+    environment:
+      REGISTRY_CENTRAL_KEY: ${REGISTRY_CENTRAL_KEY:?define REGISTRY_CENTRAL_KEY}   # la misma que Central
+    ports:
+      - "8000:8000"             # API REST: http://localhost:8000
+    volumes:
+      - registry_datos:/data    # la base de datos sobrevive a los reinicios
+
   central:
     build: ./WM_Central
     depends_on:
       - kafka
+      - registry
     environment:
       KAFKA_HOST: kafka         # nombre del servicio en la red de docker-compose
       KAFKA_PORT: "29092"       # listener INTERNAL
       PUERTO_SOCKETS: "7000"
+      REGISTRY_URL: http://registry:8000
+      REGISTRY_CENTRAL_KEY: ${REGISTRY_CENTRAL_KEY:?define REGISTRY_CENTRAL_KEY}
     ports:
       - "7000:7000"             # sockets de los Monitores
       - "8080:8080"             # panel web: http://localhost:8080
@@ -25,3 +38,4 @@ services:
 
 volumes:
   central_datos:
+  registry_datos:
