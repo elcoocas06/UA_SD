@@ -44,6 +44,7 @@ ESPERA_ENTRE_SERVICIOS = 4  # s entre servicios del fichero
 TIMEOUT_RESPUESTA = 30      # s maximos esperando respuesta de CENTRAL a una peticion
 TIMEOUT_SILENCIO = 5        # s sin noticias durante un riego -> CENTRAL no responde
 MARGEN_FIN = 60             # s extra sobre la duración antes de dejar esperar el resumen
+ANTIGUEDAD_MAXIMA = 10      # s: un mensaje más antiguo llegó mientras el FO estaba desconectado
 
 # Se rellenan en el main con los argumentos de la linea de comandos
 KAFKA_ADDR = None   # "IP:puerto" del broker 
@@ -111,7 +112,7 @@ def terminar_servicio():
     ws_actual = None
     servicio_terminado.set()    # despierta al hilo principal
 
-def procesar_notificacion(texto):
+def procesar_notificacion(texto, reciente=True):
     # Interpreta un mensaje de CENTRAL. Solo se procesan los dirigidos a ESTE operario:
     # así el operario solo ve los mensajes de la WS que le está dando servicio.
     global fase, ultimo_mensaje
@@ -119,6 +120,8 @@ def procesar_notificacion(texto):
     if len(p) < 3 or p[1] != FO_ID:
         return  # es para otro operario: se ignora
     tipo = p[0]
+    if not reciente and tipo != "END":
+        return #mensaje antiguo: solo interesa el resumen final
     try:
         if tipo == "STATIONS":      # STATIONS#FO_ID#lista
             mostrar_estaciones(p[2])
@@ -176,10 +179,12 @@ def hilo_notificaciones():
             while not consumer.assignment():
                 for registros in consumer.poll(timeout_ms=200).values():
                     for m in registros:
-                        procesar_notificacion(m.value.decode(FORMAT))
+                        reciente = time.time() - m.timestamp / 1000 <= ANTIGUEDAD_MAXIMA
+                        procesar_notificacion(m.value.decode(FORMAT), reciente)
             escuchando.set()
             for m in consumer:  # espera mensajes indefinidamente
-                procesar_notificacion(m.value.decode(FORMAT))
+                reciente = time.time() - m.timestamp / 1000 <= ANTIGUEDAD_MAXIMA
+                procesar_notificacion(m.value.decode(FORMAT), reciente)
         except Exception as e:
             print(f"[ERROR] Sin conexión con el broker Kafka ({e}. Reintentando)")
             time.sleep(2)
