@@ -5,6 +5,7 @@ import time                         # pausas, marcas de hora y tiempos de espera
 import sqlite3                  # base de datos SQLite
 import os                       # variables de entorno (Railway)
 import uuid                     # identificador único de consumidor Kafka
+import json                     # mensajes con API_Central en JSON
 import html                     # para escapar texto en la página web
 from collections import deque   # lista con tamaño máximo (para los mensajes del panel)
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor web del panel
@@ -40,8 +41,10 @@ ANTIGUEDAD_MAXIMA = 10          # Una petición más antigua (enviada con CENTRA
 TOPIC_ORDERS = "wm_ws_orders"       # CENTRAL -> Engines (texto)
 TOPIC_EVENTS = "wm_ws_events"       # Engines -> CENTRAL (texto)
 TOPIC_REQUESTS = "wm_fo_requests"       # FO -> CENTRAL (texto)   
-TOPIC_OPERATORS = "wm_fo_notifications" # CENTRAL -> FO (texto)   
-TOPICS = [TOPIC_ORDERS, TOPIC_EVENTS, TOPIC_REQUESTS, TOPIC_OPERATORS]
+TOPIC_OPERATORS = "wm_fo_notifications" # CENTRAL -> FO (texto)  
+TOPIC_ESTADO = "wm_central_state"   # central -> api central (estado cada segundo) 
+TOPIC_CLIMA = "wm_weather"  # api central -> central (alertas de wm_w)
+TOPICS = [TOPIC_ORDERS, TOPIC_EVENTS, TOPIC_REQUESTS, TOPIC_OPERATORS, TOPIC_ESTADO, TOPIC_CLIMA]
  
 # Estados que se muestran en el panel
 DISPONIBLE = "DISPONIBLE"
@@ -186,7 +189,8 @@ def nueva_estacion(ws_id, ubicacion):
             "riego_op": None,        # operario del riego en curso (None = no hay riego)
             "riego_inicio": None,
             "ultimo_data": None,     # hora del último DATA recibido
-            "pendiente": None}       # START enviado y sin confirmar: (operario, hora)
+            "pendiente": None,       # START enviado y sin confirmar: (operario, hora)
+            "alerta_clima": None}    # motivo de alerta de wm_w   
  
  
 # Al arrancar, carga de la BD las estaciones dadas de alta (con su bloqueo y revocación) y las marca DESCONECTADAS.
@@ -214,6 +218,8 @@ def estado_visible(ws):
         return FUERA_SERVICIO
     if ws["riego_op"] is not None:
         return REGANDO
+    if ws["alerta_clima"] is not None:
+        return FUERA_SERVICIO
     return DISPONIBLE
  
  
@@ -374,6 +380,10 @@ def cerrar_riego(ws_id, motivo, volumen=None, duracion=None, operador=None):
     db_ejecutar("INSERT INTO riegos (ws, operario, fecha, duracion, volumen, motivo) VALUES (?,?,?,?,?,?)",
                 (ws_id, operador, time.strftime("%Y-%m-%d %H:%M:%S"), duracion, volumen, motivo))
     enviar_resumen(operador, ws_id, volumen, duracion, motivo)      
+    with lock_est:
+        alerta = estaciones[ws_id]["alerta_clima"]
+    if alerta is not None:
+        enviar_orden(f"BLOCK{SEP}{ws_id}")  #el riego ha terminado: ahora fuera de servicio
  
  
 def enviar_resumen(operador, ws_id, volumen, duracion, motivo):
@@ -401,11 +411,14 @@ def tratar_data(p, reciente=True):
             return
 
         # Comprobar que el DATA pertenece al riego pendiente o al ya autorizado
-        if ws["riego_op"] is None:
-            if ws["pendiente"] is None:
-                log(f"[AVISO] DATA ignorado de {ws_id}: no existe petición pendiente")
-                return
-
+        recuperado = False
+        if ws["riego_op"] is None and ws["pendiente"] is None:
+            # RECUPERACIÓN: la estación está regando pero Central no lo sabía (Central se reinició durante el riego). Se adopta el riego para no perder la transacción.
+            ws["riego_op"] = operador
+            ws["riego_inicio"] = time.time()
+            recuperado = True
+            es_el_primero = False
+        elif ws["riego_op"] is None:
             if ws["pendiente"][0] != operador:
                 log(f"[AVISO] DATA ignorado de {ws_id}: operario incorrecto")
                 return
@@ -428,6 +441,10 @@ def tratar_data(p, reciente=True):
         ws["volumen"] = litros
         ws["operario"] = operador
         ws["ultimo_data"] = time.time()
+
+    if recuperado:
+        log(f"[RECUPERACIÓN] {ws_id} estaba regando para {operador}: riego en curso recuperado")
+        auditar("RIEGO_RECUPERADO", ws_id, "kafka", f"riego en curso de {operador} recuperado")
 
     if not reciente:
         return
@@ -487,7 +504,16 @@ def tratar_end(p):
             enviar_resumen(operador, ws_id, litros, segundos, motivo)
             return
 
-        log(f"[AVISO] END ignorado de {ws_id}: no existe un riego abierto")
+        # ¿Es un END repetido de un riego que ya está guardado? (Kafka puede volver a entregarlo)
+        if db_ejecutar("SELECT 1 FROM riegos WHERE ws = ? AND operario = ? AND volumen = ? AND duracion = ?", (ws_id, operador, litros, segundos), leer=True):
+            return
+
+        # RECUPERACIÓN: Central no conocía este riego (se reinició mientras la estación regaba).
+        # Se guarda igualmente para no perder la transacción y se avisa al operario.
+        db_ejecutar("INSERT INTO riegos (ws, operario, fecha, duracion, volumen, motivo) VALUES (?,?,?,?,?,?)", (ws_id, operador, time.strftime("%Y-%m-%d %H:%M:%S"), segundos, litros, motivo))
+        log(f"[RECUPERACIÓN] Riego de {operador} en {ws_id} recuperado y guardado ({litros:.2f} L, {segundos:.0f} s)")
+        auditar("RIEGO_RECUPERADO", ws_id, "kafka", f"riego de {operador}: {litros:.2f} L en {segundos:.0f} s")
+        enviar_resumen(operador, ws_id, litros, segundos, motivo)
         return
 
     cerrar_riego(
@@ -580,6 +606,32 @@ def tratar_evento_cifrado(texto, reciente=True):
     marcar_legible(ws_id, "kafka")
     tratar_evento(plano, reciente)
 
+def tratar_clima(texto, reciente=True):
+    # Mensajes de API_Central:  {"tipo": "ALERTA", "ws_id": "WS-01", "motivo": "helada", ...}
+    #                           {"tipo": "FIN", "ws_id": "WS-01"}
+    datos = json.loads(texto)
+    ws_id = datos["ws_id"]
+    with lock_est:
+        ws = estaciones.get(ws_id)
+        if ws is None:
+            return
+        regando = ws["riego_op"] is not None
+        bloqueada = ws["bloqueada"]
+        if datos["tipo"] == "ALERTA":
+            ws["alerta_clima"] = datos["motivo"]
+        else:
+            ws["alerta_clima"] = None
+
+    if datos["tipo"] == "ALERTA":
+        log(f"[CLIMA] ALERTA en {ws_id}: {datos['motivo']} ({datos.get('temp')} C en {datos.get('ciudad')})")
+        auditar("ALERTA_CLIMA", "WM_W", datos.get("ip", "-"), f"{ws_id}: {datos['motivo']} en {datos.get('ciudad')}")
+        if not regando:
+            enviar_orden(f"BLOCK{SEP}{ws_id}")  #si esta regando, se envía el riego
+    else:
+        log(f"[CLIMA] Alerta cancelada en {ws_id}: la estación se restaura")
+        auditar("FIN_ALERTA_CLIMA", "WM_W", datos.get("ip", "-"), f"{ws_id}: el clima vuelve a ser favorable")
+        if not bloqueada:
+            enviar_orden(f"ACTIVATE{SEP}{ws_id}")   # no se activa si CENTRAL la bloqueó a mano
 
 def tratar_evento(texto, reciente=True):
     p = texto.split(SEP)
@@ -590,7 +642,8 @@ def tratar_evento(texto, reciente=True):
             return
         tratar_peticion(p[2], p[1], int(p[3]))
     elif tipo == "DATA":
-        tratar_data(p, reciente)
+        if reciente: # los data antiguos no se procesan, solo cuenta el end
+            tratar_data(p, reciente)
     elif tipo == "END":
         tratar_end(p)
     elif tipo == "REJECT":
@@ -658,7 +711,20 @@ def hilo_estado():
                 ultimo[ws_id] = estado
         time.sleep(1)
  
- 
+def hilo_publicar_estado():
+    #cada segundo envía a API_Central el estado de Central en json
+    while True:
+        with lock_est:
+            lista = [{"id": ws["id"], "ubicacion": ws["ubicacion"], "estado": estado_visible(ws), "caudal": ws["caudal"], "volumen": ws["volumen"], "operario": ws["operario"],"alerta_clima": ws["alerta_clima"], "incidencia": ws["incidencia"]}
+            for ws in estaciones.values()]
+        operarios = [{"id": i} for (i,) in db_ejecutar("SELECT id FROM operarios", leer=True)]
+        estado = {"estaciones": lista, "operarios": operarios, "mensajes": list(mensajes)[-20:]}
+        try:
+            producer.send(TOPIC_ESTADO, json.dumps(estado).encode(FORMAT))
+        except Exception:
+            pass    # si kafka falla, central sigue funcioonando
+        time.sleep(1)
+
 PERIODO_PING = 5    # segundos entre latidos (PING) de Central a cada Engine
 
 
@@ -814,7 +880,7 @@ def handle_monitor(conn, addr):
                     # habrá perdido esa orden al reiniciarse: se la repetimos (con un pequeño
                     # retraso para dar tiempo a que empiece a escuchar Kafka).
                     with lock_est:
-                        reenviar = ws["bloqueada"]
+                        reenviar = ws["bloqueada"] or ws["alerta_clima"] is not None
                     if reenviar:
                         threading.Timer(3, enviar_orden, args=(f"BLOCK{SEP}{ws_id}",)).start()
                 send(conn, claves.cifrar_sesion(clave_sesion, "OK"))
@@ -893,6 +959,7 @@ def generar_pagina():
                    f"<td><form method='post'><input type='hidden' name='ws' value='{html.escape(ws_id)}'>"
                    f"<input type='number' name='duracion' value='{DURACION_POR_DEFECTO}' min='1'> s "
                    f"<button name='accion' value='start'>Iniciar riego</button>"
+                   f"<button name='accion' value='stop'>Parar riego</button>"
                    f"<button name='accion' value='block'>Bloquear</button>"
                    f"<button name='accion' value='activate'>Activar</button>"
                    f"<button name='accion' value='revocar'>Restaurar claves</button></form></td></tr>")
@@ -908,6 +975,7 @@ def generar_pagina():
             "<form method='post' style='display:inline'><input type='hidden' name='ws' value='*'>"
             f"<input type='number' name='duracion' value='{DURACION_POR_DEFECTO}' min='1'> s "
             "<button name='accion' value='start'>Iniciar riego</button>"
+            "<button name='accion' value='stop'>Parar riego</button>"
             "<button name='accion' value='block'>Bloquear</button>"
             "<button name='accion' value='activate'>Activar</button></form>"
             "<br><br><b>Dar de alta una estación:</b> "                                  # CAMBIO (#3)
@@ -961,6 +1029,16 @@ def ejecutar_accion(accion, ws_id, duracion, ubicacion=""):
             log("[SEGURIDAD] Restaurar claves se hace estación a estación")
         else:
             revocar_claves(ws_id)
+    elif accion == "stop":
+        # para el riego en curso de una estacion o de todas las que esten regando
+        with lock_est:
+            objetivos = [ws["id"] for ws in estaciones.values() if (todas or ws["id"] == ws_id) and ws["riego_op"] is not None]
+        if not objetivos:
+            log(f"[CENTRAL] No hay ningun riego en curso {'en ninguna estacion' if todas else 'en ' + ws_id}")
+        for objetivo in objetivos:
+            log(f"[CENTRAL] Orden PARAR riego en {objetivo}")
+            auditar("PARADA_RIEGO", "CENTRAL", "panel", f"riego de {objetivo} parado desde el panel")
+            enviar_orden(f"STOP{SEP}{objetivo}")
     elif accion == "alta":                                            # CAMBIO (#3)
         dar_de_alta(ws_id, ubicacion)
     elif accion == "start":
@@ -1049,8 +1127,12 @@ if len(sys.argv) in (4, 5):
     threading.Thread(target=hilo_consumidor, daemon=True,
                      args=(TOPIC_EVENTS, "wm-central-eventos", "earliest", tratar_evento_cifrado,
                            listo_eventos, "eventos de las estaciones")).start()
-    listo_peticiones.wait()     # no seguimos hasta que Kafka esté listo para recibir
+    listo_clima = threading.Event()
+    threading.Thread(target=hilo_consumidor, daemon=True, args=(TOPIC_CLIMA, f"wm-central-clima-{uuid.uuid4()}","earliest", tratar_clima, listo_clima, "alertas de clima")).start()
+    listo_peticiones.wait() # no seguimos hasta que kafka esté listo para recibir 
     listo_eventos.wait()
+    listo_clima.wait()
+    threading.Thread(target=hilo_publicar_estado, daemon=True).start()
     threading.Thread(target=hilo_estado, daemon=True).start()
     threading.Thread(target=hilo_vigilar, daemon=True).start()
     threading.Thread(target=start_servidor, daemon=True).start()
