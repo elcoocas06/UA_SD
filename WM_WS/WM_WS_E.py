@@ -125,7 +125,7 @@ def enviar_evento(msg):
     try:
         if producer is None:
             producer = KafkaProducer(bootstrap_servers=KAFKA_ADDR, max_block_ms=5000) # crea el productor la primera vez que se envía un evento
-        producer.send(TOPIC_EVENTS, cifrado.encode(FORMAT)).get(timeout=5) # espera la confirmación del broker
+        producer.send(TOPIC_EVENTS, cifrado.encode(FORMAT), key=WS_ID.encode(FORMAT)).get(timeout=5) # espera la confirmación del broker. key=WS_ID: los eventos de una estación van siempre a la misma partición y conservan el orden (DATA ... END)
         if not kafka_ok:
             print("[INFO] Conexión con WM_Central restablecida")
             kafka_ok = True
@@ -541,5 +541,12 @@ threading.Thread(target=hilo_latido, daemon=True).start()
 
 try:
     menu()
-except KeyboardInterrupt:
+except (KeyboardInterrupt, EOFError):   # Ctrl+C, o entrada cerrada (p. ej. contenedor sin terminal)
     print("\n[FIN] Engine detenido")
+finally:
+    # Se cierra el productor de Kafka antes de salir: así no sale el traceback de KafkaProducer.__del__
+    if producer is not None:
+        try:
+            producer.close(timeout=2)
+        except Exception:
+            pass
