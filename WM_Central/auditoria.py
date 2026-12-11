@@ -15,7 +15,7 @@ FICHERO = os.environ.get("WM_AUDIT") or os.path.join(
 lock = threading.Lock() # varios hilos de central auditan a la vez
 
 def auditar(accion, quien, origen, descripcion=""):
-    evento = {"fecha": time.strftime("%Y-%m-%d %H:%M:S"),
+    evento = {"fecha": time.strftime("%Y-%m-%d %H:%M:%S"),
               "accion": accion,
               "quien": quien,
               "origen": origen,
