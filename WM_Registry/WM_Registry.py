@@ -53,7 +53,7 @@
 #   GET    /central/clave_publica      (pública) -> 200 {"clave_publica": {...}} | 404 si Central aún no la ha publicado
 #   GET    /health                     -> 200 {"estado": "ok"}
 #
-# Caducidad del token: cada token vale WM_TOKEN_TTL segundos (por defecto 86400 = 24 h). Con un token caducado
+# Caducidad del token: cada token vale WM_TOKEN_TTL segundos (por defecto 60 s). Con un token caducado
 # GET/PUT/DELETE/POST-token responden 401 {"motivo": "TOKEN_CADUCADO"} y Central deniega la autenticación.
 # ==================================================================================================
 
@@ -75,7 +75,7 @@ DB_FILE = os.environ.get("WM_REGISTRY_DB", "registry.db")
 CLAVE_CENTRAL = os.environ.get("REGISTRY_CENTRAL_KEY", "")
 CERT = os.environ.get("REGISTRY_CERT", "")
 CLAVE_PRIVADA = os.environ.get("REGISTRY_KEY", "")
-TOKEN_TTL = int(os.environ.get("WM_TOKEN_TTL", 86400))   # segundos que vale un token desde que se emite (24 h por defecto)
+TOKEN_TTL = int(os.environ.get("WM_TOKEN_TTL", 60))   # segundos que vale un token desde que se emite (60 s por defecto)
 
 ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 MAX_CUERPO = 8192                                      # bytes máximos para una petición
