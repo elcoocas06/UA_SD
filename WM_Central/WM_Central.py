@@ -12,8 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor
 from urllib.parse import parse_qs                                      # leer formularios web
  
 from kafka import KafkaProducer, KafkaConsumer   # enviar órdenes a los Engine y leer sus eventos y las peticiones de los operarios
-from kafka.admin import KafkaAdminClient, NewTopic   # crear los topics de Kafka si no existen
-from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError   # errores que se esperan: broker aún no disponible o topic ya creado
+from kafka.admin import KafkaAdminClient, NewTopic, NewPartitions   # crear los topics de Kafka si no existen
+from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError, InvalidPartitionsError   # errores que se esperan: broker aún no disponible o topic ya creado
 
 # RELEASE 2: seguridad (claves por estación, verificación con el Registry y cifrado de Kafka)
 from seguridad import GestorClaves, ErrorSeguridad, MensajeIlegible   # claves por estación, autenticación RSA y cifrado; MensajeIlegible = mensaje que no se puede descifrar
@@ -45,6 +45,7 @@ TOPIC_OPERATORS = "wm_fo_notifications" # CENTRAL -> FO (texto)
 TOPIC_ESTADO = "wm_central_state"   # central -> api central (estado cada segundo) 
 TOPIC_CLIMA = "wm_weather"  # api central -> central (alertas de wm_w)
 TOPICS = [TOPIC_ORDERS, TOPIC_EVENTS, TOPIC_REQUESTS, TOPIC_OPERATORS, TOPIC_ESTADO, TOPIC_CLIMA]
+PARTICIONES = {TOPIC_ORDERS: 3, TOPIC_EVENTS: 3, TOPIC_REQUESTS: 3, TOPIC_OPERATORS: 3, TOPIC_ESTADO: 1, TOPIC_CLIMA: 1}
  
 # Estados que se muestran en el panel
 DISPONIBLE = "DISPONIBLE"
@@ -235,24 +236,26 @@ def conectar_kafka():
             log(f"[KAFKA] Broker {KAFKA_ADDR} no disponible. Reintento en 3s")
             time.sleep(3)
  
- 
 def crear_topics():
     try:
         admin = KafkaAdminClient(bootstrap_servers=KAFKA_ADDR)
         for topic in TOPICS:
             try:
-                admin.create_topics([NewTopic(name=topic, num_partitions=1, replication_factor=1)])
+                admin.create_topics([NewTopic(name=topic, num_partitions=PARTICIONES[topic], replication_factor=1)])
             except TopicAlreadyExistsError:
-                pass
+                try:
+                    admin.create_partitions({topic: NewPartitions(total_count=PARTICIONES[topic])})
+                    log(f"[KAFKA] {topic} ampliado a {PARTICIONES[topic]} particiones")
+                except InvalidPartitionsError:
+                    pass
         admin.close()
     except Exception as e:
-        log(f"[KAFKA] No se han podido crear los topics ({e}). Se confía en la creación automática")
+        log(f"[KAFKA] No se han podido crear los topics ({e})")
  
- 
-def publicar(topic, texto):
+def publicar(topic, texto, clave=None):
     # envío con errores controlados. Si Kafka falla, se registra y CENTRAL sigue funcionando.
     try:
-        futuro = producer.send(topic, texto.encode(FORMAT))
+        futuro = producer.send(topic, texto.encode(FORMAT), key=clave.encode(FORMAT) if clave else None)
         futuro.get(timeout=5)
         return True
     except Exception as e:
@@ -273,7 +276,7 @@ def enviar_orden(texto):
         except ErrorSeguridad as e:
             log(f"[SEGURIDAD] Orden '{campos[0]}' no enviada a {ws_id}: {e}")
             continue
-        if publicar(TOPIC_ORDERS, mensaje):
+        if publicar(TOPIC_ORDERS, mensaje, ws_id):
             enviado = True
     return enviado
  
@@ -284,7 +287,7 @@ def avisar(operador, mensaje, texto_log=None):
     # Si se indica texto_log, se muestra también en la pantalla de CENTRAL.
     if texto_log:
         log(f"[CENTRAL -> {operador}] {texto_log}")
-    publicar(TOPIC_OPERATORS, mensaje)
+    publicar(TOPIC_OPERATORS, mensaje, operador)
  
  
 def info(operador, ws_id, texto):
@@ -300,7 +303,6 @@ def enviar_lista(operador):
     # ';' y '|' separan los datos de la lista: se quitan de la ubicación por si acaso
     lista = "|".join(f"{i};{u.replace(';', ',').replace('|', '/')};{e}" for i, u, e in filas)
     avisar(operador, f"STATIONS{SEP}{operador}{SEP}{lista}", f"Lista de {len(filas)} estaciones enviada")
- 
  
 ########## LOGICA: PETICIONES DE RIEGO ##########
  
@@ -441,6 +443,9 @@ def tratar_data(p, reciente=True):
                 return
 
             es_el_primero = False
+
+            if litros < ws["volumen"]:
+                return
 
         ws["caudal"] = caudal
         ws["volumen"] = litros

@@ -71,7 +71,7 @@ def enviar(msg):
     try:
         if producer is None:
             producer = KafkaProducer(bootstrap_servers=KAFKA_ADDR, max_block_ms=5000)
-        producer.send(TOPIC_REQUESTS, msg.encode(FORMAT)).get(timeout=5)
+        producer.send(TOPIC_REQUESTS, msg.encode(FORMAT), key=FO_ID.encode(FORMAT)).get(timeout=5)
         if not kafka_ok:
             print("[INFO] Conexión con WM_Central restablecida")
             kafka_ok = True
