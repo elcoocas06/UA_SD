@@ -12,8 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor
 from urllib.parse import parse_qs                                      # leer formularios web
  
 from kafka import KafkaProducer, KafkaConsumer   # enviar órdenes a los Engine y leer sus eventos y las peticiones de los operarios
-from kafka.admin import KafkaAdminClient, NewTopic   # crear los topics de Kafka si no existen
-from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError   # errores que se esperan: broker aún no disponible o topic ya creado
+from kafka.admin import KafkaAdminClient, NewTopic, NewPartitions   # crear los topics de Kafka si no existen
+from kafka.errors import NoBrokersAvailable, TopicAlreadyExistsError, InvalidPartitionsError   # errores que se esperan: broker aún no disponible o topic ya creado
 
 # RELEASE 2: seguridad (claves por estación, verificación con el Registry y cifrado de Kafka)
 from seguridad import GestorClaves, ErrorSeguridad, MensajeIlegible   # claves por estación, autenticación RSA y cifrado; MensajeIlegible = mensaje que no se puede descifrar
@@ -21,8 +21,9 @@ from seguridad import GestorClaves, ErrorSeguridad, MensajeIlegible   # claves p
 # Auditoría: la implementa auditoria.py (otro módulo). Si todavía no existe, no se hace nada.
 # Firma acordada: auditar(accion, quien, origen, descripcion)
 try:
-    from auditoria import auditar
+    from auditoria import auditar, FICHERO as FICHERO_AUDITORIA
 except ImportError:
+    FICHERO_AUDITORIA = None
     def auditar(accion, quien, origen, descripcion=""):
         pass
  
@@ -45,6 +46,7 @@ TOPIC_OPERATORS = "wm_fo_notifications" # CENTRAL -> FO (texto)
 TOPIC_ESTADO = "wm_central_state"   # central -> api central (estado cada segundo) 
 TOPIC_CLIMA = "wm_weather"  # api central -> central (alertas de wm_w)
 TOPICS = [TOPIC_ORDERS, TOPIC_EVENTS, TOPIC_REQUESTS, TOPIC_OPERATORS, TOPIC_ESTADO, TOPIC_CLIMA]
+PARTICIONES = {TOPIC_ORDERS: 3, TOPIC_EVENTS: 3, TOPIC_REQUESTS: 3, TOPIC_OPERATORS: 3, TOPIC_ESTADO: 1, TOPIC_CLIMA: 1}
  
 # Estados que se muestran en el panel
 DISPONIBLE = "DISPONIBLE"
@@ -235,24 +237,26 @@ def conectar_kafka():
             log(f"[KAFKA] Broker {KAFKA_ADDR} no disponible. Reintento en 3s")
             time.sleep(3)
  
- 
 def crear_topics():
     try:
         admin = KafkaAdminClient(bootstrap_servers=KAFKA_ADDR)
         for topic in TOPICS:
             try:
-                admin.create_topics([NewTopic(name=topic, num_partitions=1, replication_factor=1)])
+                admin.create_topics([NewTopic(name=topic, num_partitions=PARTICIONES[topic], replication_factor=1)])
             except TopicAlreadyExistsError:
-                pass
+                try:
+                    admin.create_partitions({topic: NewPartitions(total_count=PARTICIONES[topic])})
+                    log(f"[KAFKA] {topic} ampliado a {PARTICIONES[topic]} particiones")
+                except InvalidPartitionsError:
+                    pass
         admin.close()
     except Exception as e:
-        log(f"[KAFKA] No se han podido crear los topics ({e}). Se confía en la creación automática")
+        log(f"[KAFKA] No se han podido crear los topics ({e})")
  
- 
-def publicar(topic, texto):
+def publicar(topic, texto, clave=None):
     # envío con errores controlados. Si Kafka falla, se registra y CENTRAL sigue funcionando.
     try:
-        futuro = producer.send(topic, texto.encode(FORMAT))
+        futuro = producer.send(topic, texto.encode(FORMAT), key=clave.encode(FORMAT) if clave else None)
         futuro.get(timeout=5)
         return True
     except Exception as e:
@@ -273,7 +277,7 @@ def enviar_orden(texto):
         except ErrorSeguridad as e:
             log(f"[SEGURIDAD] Orden '{campos[0]}' no enviada a {ws_id}: {e}")
             continue
-        if publicar(TOPIC_ORDERS, mensaje):
+        if publicar(TOPIC_ORDERS, mensaje, ws_id):
             enviado = True
     return enviado
  
@@ -284,7 +288,7 @@ def avisar(operador, mensaje, texto_log=None):
     # Si se indica texto_log, se muestra también en la pantalla de CENTRAL.
     if texto_log:
         log(f"[CENTRAL -> {operador}] {texto_log}")
-    publicar(TOPIC_OPERATORS, mensaje)
+    publicar(TOPIC_OPERATORS, mensaje, operador)
  
  
 def info(operador, ws_id, texto):
@@ -300,7 +304,6 @@ def enviar_lista(operador):
     # ';' y '|' separan los datos de la lista: se quitan de la ubicación por si acaso
     lista = "|".join(f"{i};{u.replace(';', ',').replace('|', '/')};{e}" for i, u, e in filas)
     avisar(operador, f"STATIONS{SEP}{operador}{SEP}{lista}", f"Lista de {len(filas)} estaciones enviada")
- 
  
 ########## LOGICA: PETICIONES DE RIEGO ##########
  
@@ -441,6 +444,9 @@ def tratar_data(p, reciente=True):
                 return
 
             es_el_primero = False
+
+            if litros < ws["volumen"]:
+                return
 
         ws["caudal"] = caudal
         ws["volumen"] = litros
@@ -722,7 +728,8 @@ def hilo_publicar_estado():
     #cada segundo envía a API_Central el estado de Central en json
     while True:
         with lock_est:
-            lista = [{"id": ws["id"], "ubicacion": ws["ubicacion"], "estado": estado_visible(ws), "caudal": ws["caudal"], "volumen": ws["volumen"], "operario": ws["operario"],"alerta_clima": ws["alerta_clima"], "incidencia": ws["incidencia"]}
+            lista = [{"id": ws["id"], "ubicacion": ws["ubicacion"], "estado": estado_visible(ws), "caudal": ws["caudal"], "volumen": ws["volumen"], "operario": ws["operario"],"alerta_clima": ws["alerta_clima"], "incidencia": ws["incidencia"],
+             "conectado": ws["conectado"], "bloqueada": ws["bloqueada"], "revocada": ws["revocada"]}
             for ws in estaciones.values()]
         operarios = [{"id": i} for (i,) in db_ejecutar("SELECT id FROM operarios", leer=True)]
         estado = {"estaciones": lista, "operarios": operarios, "mensajes": list(mensajes)[-20:]}
@@ -977,7 +984,7 @@ def generar_pagina():
     return ("<!DOCTYPE html><html><head><meta charset='utf-8'><meta http-equiv='refresh' content='2'>"
             "<title>WM_Central</title><style>" + CSS + "</style></head><body>"
             "<h1>WaterManagement · Panel de CENTRAL</h1>"
-            f"<div class='sub'>{len(filas)} estaciones registradas · Kafka: {html.escape(KAFKA_ADDR)}</div>"
+            f"<div class='sub'>{len(filas)} estaciones registradas · Kafka: {html.escape(KAFKA_ADDR)} · <a href='/auditoria' style='color:#8fb8d8'>Ver auditoría</a></div>"
             f"<div class='resumen'>{resumen}</div><br>"
             "<table><tr><th>ID</th><th>Ubicación</th><th>Estado</th><th>Caudal (L/min)</th>"
             "<th>Volumen (L)</th><th>Operario</th><th>Acciones</th></tr>" + cuerpo + "</table>"
@@ -1071,8 +1078,30 @@ def ejecutar_accion(accion, ws_id, duracion, ubicacion=""):
         enviar_orden(f"{'BLOCK' if bloquear else 'ACTIVATE'}{SEP}{'ALL' if todas else ws_id}")
  
  
+def ultimas_lineas_auditoria(n=100):
+    # Devuelve las últimas n líneas del registro de auditoría (la más reciente, al final)
+    if FICHERO_AUDITORIA is None:
+        return "Auditoría no disponible."
+    try:
+        with open(FICHERO_AUDITORIA, encoding="utf-8") as f:
+            lineas = deque(f, maxlen=n)
+    except FileNotFoundError:
+        return "Todavía no hay eventos de auditoría."
+    except OSError as e:
+        return f"No se puede leer la auditoría ({e})"
+    return "".join(lineas) or "Todavía no hay eventos de auditoría."
+
+
 class PanelHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.split("?")[0] == "/auditoria":     # registro de auditoría en texto plano
+            pagina = ultimas_lineas_auditoria().encode(FORMAT)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(pagina)))
+            self.end_headers()
+            self.wfile.write(pagina)
+            return
         pagina = generar_pagina().encode(FORMAT)
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
