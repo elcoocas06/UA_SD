@@ -307,6 +307,8 @@ def enviar_lista(operador):
 def denegar(operador, ws_id, motivo):
     # DENIED#FO_ID#WS_ID#motivo
     avisar(operador, f"DENIED{SEP}{operador}{SEP}{ws_id}{SEP}{motivo}", f"Riego DENEGADO en {ws_id}: {motivo}")
+    auditar("RIEGO_DENEGADO", operador, "kafka", f"{ws_id}: {motivo}")
+
     if operador == "MANUAL":
         # la petición se hizo desde el menú de la propia WS. Nadie escucha al
         # "operario" MANUAL, así que la respuesta se envía a la estación como orden DENIED.
@@ -316,7 +318,8 @@ def denegar(operador, ws_id, motivo):
 def tratar_peticion(operador, ws_id, duracion):
     # Pasos de la mecánica de la solución: validar -> pedir autorización a la WS -> riego
     info(operador, ws_id, f"Petición recibida: riego durante {duracion} s")      
- 
+    auditar("PETICION_RIEGO", operador, "kafka", f"riego en {ws_id} durante {duracion} s")
+
     # 1) ¿Operario válido?
     if operador not in OPERADORES_ESPECIALES and not operario_existe(operador):
         denegar(operador, ws_id, "operario no registrado en CENTRAL")
@@ -379,7 +382,9 @@ def cerrar_riego(ws_id, motivo, volumen=None, duracion=None, operador=None):
         ws["volumen"] = 0.0
     db_ejecutar("INSERT INTO riegos (ws, operario, fecha, duracion, volumen, motivo) VALUES (?,?,?,?,?,?)",
                 (ws_id, operador, time.strftime("%Y-%m-%d %H:%M:%S"), duracion, volumen, motivo))
-    enviar_resumen(operador, ws_id, volumen, duracion, motivo)      
+    enviar_resumen(operador, ws_id, volumen, duracion, motivo)
+    auditar("RIEGO_FINALIZADO", ws_id, "kafka", f"{operador}: {volumen:.2f} L en {duracion:.0f} s ({MOTIVOS_END.get(motivo, motivo)})")
+
     with lock_est:
         alerta = estaciones[ws_id]["alerta_clima"]
     if alerta is not None:
@@ -683,6 +688,7 @@ def hilo_consumidor(topic, grupo, desde, procesar, listo, descripcion):
             procesar(mensaje.value.decode(FORMAT), reciente)
         except Exception as e:
             log(f"[ERROR] Mensaje ignorado ({e!r}): {mensaje.value!r}")
+            auditar("ERROR", "CENTRAL", "kafka", f"mensaje ignorado: {e!r}")
  
     # Hasta que Kafka asigna el topic no se puede recibir nada. Los mensajes que devuelva
     # poll() mientras tanto también se procesan (antes se descartaban).
@@ -708,6 +714,7 @@ def hilo_estado():
             if ultimo.get(ws_id) != estado:
                 if ws_id in ultimo:
                     log(f"[WS {ws_id}] {ultimo[ws_id]} -> {estado}")
+                    auditar("CAMBIO_ESTADO", ws_id, "central", f"{ultimo[ws_id]} -> {estado}")
                 ultimo[ws_id] = estado
         time.sleep(1)
  
@@ -869,12 +876,14 @@ def handle_monitor(conn, addr):
                     ws["monitor"] = msg[2]
                 if msg[2] == "KO" and anterior_estado != "KO":
                     log(f"[!!! AVERIA !!!] El Monitor de {ws_id} informa de una FUGA")
+                    auditar("FUGA", ws_id, ip, "el Monitor informa de una fuga")
                     # CAMBIO: si la WS estaba regando, el riego termina y se avisa en ese momento al
                     # operario que recibía el servicio (lo pide la guía). Si después llega el END de la
                     # estación (FUGA, o RECUPERADO si cayó el Engine), tratar_end corrige el registro.
                     cerrar_riego(ws_id, "AVERIA")
                 elif msg[2] == "OK" and anterior_estado == "KO":
                     log(f"[AVERIA RESUELTA] El Monitor de {ws_id} informa de que la fuga está resuelta")
+                    auditar("FUGA_RESUELTA", ws_id, ip, "fuga resuelta")
                 if msg[2] == "OK" and anterior_estado != "OK":
                     # El Engine acaba de (re)conectar. Si esta WS estaba bloqueada, el Engine
                     # habrá perdido esa orden al reiniciarse: se la repetimos (con un pequeño
@@ -901,6 +910,7 @@ def handle_monitor(conn, addr):
                     ws["monitor"] = "WAIT"
             if era_actual:
                 log(f"[WS {ws_id}] DESCONECTADA")
+                auditar("DESCONEXION", ws_id, addr[0], "conexión con el Monitor perdida")
  
  
 def start_servidor():
@@ -1001,6 +1011,7 @@ def dar_de_alta(ws_id, ubicacion):
         estaciones[ws_id] = nueva_estacion(ws_id, ubicacion)
     db_ejecutar("INSERT OR IGNORE INTO estaciones VALUES (?, ?, 'ACTIVA')", (ws_id, ubicacion))
     log(f"[ALTA] Estación {ws_id} ({ubicacion}) dada de alta. DESCONECTADA hasta que conecte")
+    auditar("ALTA_ESTACION", "CENTRAL", "panel", f"{ws_id} ({ubicacion})")
  
  
 # [R2 · REVOCACIÓN] botón "Restaurar claves": borra la clave de la estación, corta su riego y la deja fuera de servicio
@@ -1056,6 +1067,7 @@ def ejecutar_accion(accion, ws_id, duracion, ubicacion=""):
         for i in ids:                                               # CAMBIO: el bloqueo se guarda en la BD
             db_ejecutar("UPDATE estaciones SET estado = ? WHERE id = ?", ("BLOQUEADA" if bloquear else "ACTIVA", i))
         log(f"[CENTRAL] Orden {'BLOQUEAR' if bloquear else 'ACTIVAR'} a {'todas las WS' if todas else ws_id}")
+        auditar("BLOQUEO" if bloquear else "ACTIVACION", "CENTRAL", "panel", "todas las WS" if todas else ws_id)
         enviar_orden(f"{'BLOCK' if bloquear else 'ACTIVATE'}{SEP}{'ALL' if todas else ws_id}")
  
  
