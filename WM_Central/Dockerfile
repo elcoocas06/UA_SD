@@ -19,7 +19,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 2) Código
-COPY WM_Central.py seguridad.py rsa_cod.py ./
+COPY WM_Central.py seguridad.py rsa_cod.py auditoria.py ./
 
 # Valores por defecto (se pueden cambiar con -e en docker run o con variables en Railway)
 ENV PYTHONUNBUFFERED=1 \
