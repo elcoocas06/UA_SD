@@ -518,6 +518,13 @@ if __name__ == "__main__":
     # un hilo atiende cada cliente
     servidor = ThreadingHTTPServer(("0.0.0.0", puerto), RegistryHandler)
 
+    # HTTPS propio: si el certificado y la clave llegan en variables (así no están en el repositorio), se guardan en /tmp
+    if os.environ.get("REGISTRY_CERT_PEM") and os.environ.get("REGISTRY_KEY_PEM"):
+        CERT, CLAVE_PRIVADA = "/tmp/cert.pem", "/tmp/key.pem"
+        open(CERT, "w").write(os.environ["REGISTRY_CERT_PEM"])
+        open(CLAVE_PRIVADA, "w").write(os.environ["REGISTRY_KEY_PEM"])
+        os.chmod(CLAVE_PRIVADA, 0o600)
+
     if CERT and CLAVE_PRIVADA:
         # HTTPS propio: se carga el certificado y la clave privada y se cifra el socket con TLS
         contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
