@@ -62,12 +62,13 @@ Menú del FO:  1) Solicitar riego   2) Ejecutar fichero de servicios   3) Ver es
 -----------------------------------------------------------------
 2. PC 1 - OFICINA METEOROLÓGICA (WM_W)
 -----------------------------------------------------------------
-Primero se guarda la API key en la terminal (NO en el comando ni en el repositorio):
-  Linux / macOS (bash):   export OPENWEATHER_API_KEY=<tu_api_key>
-  Windows (PowerShell):   $env:OPENWEATHER_API_KEY="<tu_api_key>"
+La API key de OpenWeather va en un fichero (NO en el comando, ni en la imagen, ni en el repositorio).
+WM_W lo vuelve a leer en cada ciclo (4 s), así que se puede cambiar sin reiniciar nada:
+  mkdir -p config
+  nano config/api_key.txt          (pegar la clave, guardar con Ctrl+O y salir con Ctrl+X)
 
-Después se lanza (el -e sin valor copia la variable de la terminal al contenedor):
-  docker run -it --rm --name wm_w -e OPENWEATHER_API_KEY javierr11/ua_sd:w https://apicentral-production-25063781.up.railway.app
+Después se lanza DESDE ESA MISMA CARPETA (-v monta config/ dentro del contenedor):
+  docker run -it --rm --name wm_w -v "$(pwd)/config:/app/config" javierr11/ua_sd:w https://apicentral-production-25063781.up.railway.app
 
 Menú de WM_W:  1) Ver ciudades   2) Cambiar/añadir ciudad de una WS   3) Quitar WS   4) Ver alertas
 Ciudades de partida (fichero de la imagen):  WS-01 Alicante, WS-02 Madrid, WS-03 Kiev, WS-04 Helsinki
@@ -79,6 +80,12 @@ Probar una alerta de helada y su cancelación:
   - Opción 2: volver a poner una ciudad templada (por ejemplo Alicante).
     Se cancela la alerta y la estación vuelve a DISPONIBLE.
 
+
+Probar un error de la API key (sin reiniciar nada), desde otra terminal en la misma carpeta:
+  - nano config/api_key.txt -> cambiar el último carácter y guardar.
+    WM_W muestra "API key no válida"; el Front y Central muestran "Imposible acceder al clima".
+  - nano config/api_key.txt -> volver a poner el carácter correcto y guardar.
+    En el siguiente ciclo vuelven las temperaturas y Central indica "Acceso al clima restablecido".
 
 -----------------------------------------------------------------
 3. PC 2 - ESTACIONES DE RIEGO (WM_WS_M + WM_WS_E)
