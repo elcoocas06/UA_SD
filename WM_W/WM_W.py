@@ -2,7 +2,7 @@
 # - informa del clima a api_central (PUT /weather/ws_id)
 # - avisa de una alerta (POST /alerts)
 # - avisa de que la alerta se cancela (DELETE /alerts/ws_id)
-# La API key se lee de la variable de entoro OPENWEATHER_API_KEY
+# La API key se lee del fichero config/api_key.txt en cada ciclo (se puede cambiar sin reiniciar)
 
 import json
 import os
@@ -10,13 +10,16 @@ import sys
 import threading
 import time
 import requests
+import getpass # pedir la api key 
 
 url_openweather = "https://api.openweathermap.org/data/2.5/weather"
 periodo = 4
 timeout_http = 5 
 api_key = None
+api_key_anterior = None # para avisar cunado la clave del fichero cambia
 api_central = None
 fichero_ciudades = "localizacion/ciudades.json"
+fichero_api_key = "config/api_key.txt"
 
 lock = threading.Lock() 
 ultimo_clima = {}
@@ -92,7 +95,21 @@ def informar_clima(ws_id, datos):
 
 ### ciclo de consulta ###
 
+def leer_api_key():
+    # la api se lee del fichero en cada ciclo. Si se edita el cambio se aplica sin reiniciar
+    global api_key, api_key_anterior
+    with open(fichero_api_key, encoding="utf-8") as f:
+        api_key = f.read().strip()
+    if api_key_anterior is not None and api_key != api_key_anterior:
+        print("[INFO] La API key del fichero ha cambiado. Se usa desde este ciclo")
+    api_key_anterior = api_key
+
 def ciclo():
+    try:
+        leer_api_key()
+    except OSError as e:
+        print(f"[ERROR] No se puede leer la API key de {fichero_api_key} ({e}). Se reintenta en el siguiente ciclo")
+        return
     try:
         ciudades = leer_ciudades()
     except (OSError, ValueError) as e:
@@ -156,8 +173,9 @@ def hilo_consulta():
 ### menu ###
 
 def menu():
+    global api_key
     while True:
-        print("\n1) Ver ciudades  2) Cambiar/añadir ciudad de una WS  3) Quitar WS  4) Ver alertas")
+        print("\n1) Ver ciudades  2) Cambiar/añadir ciudad de una WS  3) Quitar WS  4) Ver alertas  5) Cambiar API key")
         op = input("").strip()
         if op == "1":
             for ws_id, ciudad in leer_ciudades().items():
@@ -185,6 +203,11 @@ def menu():
             activas = {w: m for w, m in estado.items() if m}
             print("  Sin alertas" if not activas else
                   "\n".join(f"  {w}: {m}" for w, m in activas.items()))
+        elif op == "5":
+            nueva = getpass.getpass("Nueva API key de Openweather: ").strip()
+            if nueva:
+                api_key = nueva
+                print("[INFO] API key cambiada. Se usa en el siguiente ciclo")
         else:
             print("Opción no válida")
 
@@ -198,12 +221,6 @@ if len(sys.argv) not in (2,3):
 api_central = sys.argv[1].rstrip("/")
 if len(sys.argv) == 3:
     fichero_ciudades = sys.argv[2]
-
-# la api se lee de una variable
-api_key = os.environ.get("OPENWEATHER_API_KEY")
-if not api_key:
-    print("[ERROR] Falta la variable de entorno OPENWEATHER_API_KEY")
-    sys.exit(1)
 
 print(f"[INFO] API_Central: {api_central} | ciudades: {fichero_ciudades} | consulta cada {periodo} s")
 
