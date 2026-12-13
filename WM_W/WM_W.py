@@ -10,7 +10,6 @@ import sys
 import threading
 import time
 import requests
-import getpass # pedir la api key 
 
 url_openweather = "https://api.openweathermap.org/data/2.5/weather"
 periodo = 4
@@ -173,7 +172,6 @@ def hilo_consulta():
 ### menu ###
 
 def menu():
-    global api_key
     while True:
         print("\n1) Ver ciudades  2) Cambiar/añadir ciudad de una WS  3) Quitar WS  4) Ver alertas  5) Cambiar API key")
         op = input("").strip()
@@ -203,11 +201,6 @@ def menu():
             activas = {w: m for w, m in estado.items() if m}
             print("  Sin alertas" if not activas else
                   "\n".join(f"  {w}: {m}" for w, m in activas.items()))
-        elif op == "5":
-            nueva = getpass.getpass("Nueva API key de Openweather: ").strip()
-            if nueva:
-                api_key = nueva
-                print("[INFO] API key cambiada. Se usa en el siguiente ciclo")
         else:
             print("Opción no válida")
 
