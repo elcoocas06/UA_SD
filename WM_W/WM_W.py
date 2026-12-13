@@ -173,7 +173,7 @@ def hilo_consulta():
 
 def menu():
     while True:
-        print("\n1) Ver ciudades  2) Cambiar/añadir ciudad de una WS  3) Quitar WS  4) Ver alertas  5) Cambiar API key")
+        print("\n1) Ver ciudades  2) Cambiar/añadir ciudad de una WS  3) Quitar WS  4) Ver alertas")
         op = input("").strip()
         if op == "1":
             for ws_id, ciudad in leer_ciudades().items():
