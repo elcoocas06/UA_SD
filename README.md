@@ -63,7 +63,7 @@ Nombres.txt                          Autores
 
 ## 3. Seguridad (Release 2)
 
-- **Alta en el Registry por HTTPS.** La estación genera su par de claves RSA-2048 y envía al Registry solo la clave pública. La privada no sale de la estación. En Railway el HTTPS lo aporta la plataforma, y el Monitor valida el certificado y avisa si la URL no es `https://`.
+- **Alta en el Registry por HTTPS.** La estación genera su par de claves RSA-2048 y envía al Registry solo la clave pública. La privada no sale de la estación. El HTTPS es propio: el Registry carga su certificado autofirmado y su clave privada desde variables de entorno y se publica con un proxy TCP de Railway, que no descifra el tráfico. El Monitor y Central validan ese certificado (`WM_Registry/registry_cert.pem`, el certificado público) y el Monitor avisa si la URL no es `https://`.
 - **Token caducable.** El Registry entrega un token aleatorio y guarda solo su hash SHA-256. Caduca a los `WM_TOKEN_TTL` segundos (60 por defecto). Si caduca, la estación pide uno nuevo firmando un reto de un solo uso con su clave privada.
 - **Autenticación Monitor ↔ Central por sockets.** Mensajes `HELLO`, `CHALLENGE`, `PROOF` y `OK`, con números aleatorios de un solo uso y firmas RSA en las dos direcciones. El token viaja cifrado con la clave pública de Central, nunca en claro. Central lo comprueba con el Registry (existe, es de esa estación y no ha caducado). Una estación no registrada recibe una denegación.
 - **Clave simétrica única por estación.** Central genera una clave Fernet (AES-128-CBC con HMAC-SHA256) para cada estación y se la entrega cifrada con RSA y firmada. No hay claves en el código.
@@ -110,12 +110,12 @@ Cada servicio se construye desde su carpeta (Root Directory) con su `Dockerfile`
 | Servicio | Carpeta | Volumen | Variables |
 |---|---|---|---|
 | Kafka | `kafka` | | Listeners interno y externo (`KAFKA_LISTENERS`, `KAFKA_ADVERTISED_LISTENERS`) y proxy TCP público |
-| WM_Registry | `WM_Registry` | `/data` | `REGISTRY_CENTRAL_KEY`, dominio público (HTTPS) |
-| WM_Central | `WM_Central` | `/data` | `KAFKA_HOST`, `KAFKA_PORT`, `REGISTRY_URL`, `REGISTRY_CENTRAL_KEY`, proxy TCP al puerto 7000 |
+| WM_Registry | `WM_Registry` | `/data` | `REGISTRY_CENTRAL_KEY`, `PORT=8000`, `REGISTRY_CERT_PEM`, `REGISTRY_KEY_PEM`; proxy TCP al puerto 8000 (`metro.proxy.rlwy.net:52112`) |
+| WM_Central | `WM_Central` | `/data` | `KAFKA_HOST`, `KAFKA_PORT`, `REGISTRY_URL` (`https://metro.proxy.rlwy.net:52112`), `REGISTRY_CENTRAL_KEY`, `WM_CA_PEM`, proxy TCP al puerto 7000 |
 | API_Central | `API_Central` | | `KAFKA_ADDR` |
 | Front | `Front` | | `API_CENTRAL` (URL de API_Central) |
 
-`REGISTRY_CENTRAL_KEY` debe ser **la misma** en Registry y Central. Los valores de las claves se configuran solo en Railway y nunca se suben al repositorio.
+`REGISTRY_CENTRAL_KEY` debe ser **la misma** en Registry y Central. Los valores de las claves se configuran solo en Railway y nunca se suben al repositorio. En el repositorio solo está el certificado público del Registry (`WM_Registry/registry_cert.pem`); su clave privada está únicamente en `REGISTRY_KEY_PEM`.
 
 ### Variables de entorno
 
@@ -125,17 +125,19 @@ Cada servicio se construye desde su carpeta (Root Directory) con su `Dockerfile`
 | | `PORT` | 8000 | Puerto HTTP |
 | | `WM_REGISTRY_DB` | `/data/registry.db` | Base de datos |
 | | `WM_TOKEN_TTL` | 60 | Segundos de vida de un token |
-| | `REGISTRY_CERT`, `REGISTRY_KEY` | vacío | Opcionales: servir HTTPS con certificado propio |
+| | `REGISTRY_CERT_PEM`, `REGISTRY_KEY_PEM` | vacío | Contenido del certificado y de su clave privada. Con las dos, el Registry sirve HTTPS; sin ellas, HTTP (pruebas locales) |
 | WM_Central | `PUERTO_SOCKETS` | 7000 | Puerto de los Monitores |
 | | `KAFKA_HOST`, `KAFKA_PORT` | `localhost`, 9092 | Broker de Kafka |
 | | `PUERTO_WEB` | 8080 | Panel web |
 | | `WM_DB` | `/data/wm_central.db` | Base de datos |
 | | `REGISTRY_URL`, `REGISTRY_CENTRAL_KEY` | vacío | Registry y secreto compartido |
+| | `WM_CA_PEM` | vacío | Contenido del certificado del Registry, para validar su HTTPS |
 | | `WM_AUDIT` | junto a la BD | Ruta del registro de auditoría |
 | API_Central | `KAFKA_ADDR`, `PORT` | `localhost:9092`, 3000 | Broker de Kafka y puerto |
 | Front | `API_CENTRAL`, `PORT` | `http://localhost:3000`, 8080 | URL de API_Central y puerto |
 | WM_W | `config/api_key.txt` | (obligatoria) | API key de OpenWeather en un fichero; se lee en cada ciclo y se monta con `-v` |
 | WM_WS_M | `WM_REGISTRY_URL` | vacío | URL del Registry (alternativa al 6.º argumento) |
+| | `WM_CA_CERT` | vacío | Ruta del certificado del Registry dentro del contenedor (se monta `registry_cert.pem` con `-v`) |
 | WM_WS_M y WM_WS_E | `WM_DATOS` | `/app/datos` | Carpeta de claves RSA y del fichero de riego (se monta un volumen) |
 
 ---
@@ -152,7 +154,7 @@ Todo con Docker, sin IDE. Los comandos exactos, las comprobaciones y las pruebas
 Resumen de la secuencia:
 
 1. `docker pull` de las imágenes `fo`, `w` y `ws`.
-2. Lanzar el Monitor de cada estación (terminal con `-it`) y, en su menú, **1) Registrarse** y **2) Autenticarse**. En las veces siguientes se autentica solo.
+2. Lanzar el Monitor de cada estación (terminal con `-it`), con `registry_cert.pem` en la carpeta de lanzamiento, y, en su menú, **1) Registrarse** y **2) Autenticarse**. En las veces siguientes se autentica solo.
 3. Lanzar el Engine de cada estación.
 4. Lanzar WM_W (con la API key en el fichero `config/api_key.txt`, montado con `-v`) y los operarios (WM_FO).
 5. Seguir el sistema en el panel de Central, en su auditoría (`/auditoria`) y en el Front.
@@ -169,7 +171,7 @@ En el menú de WM_W, la opción **2** cambia la ciudad de una estación. Se apli
 REGISTRY_CENTRAL_KEY=<una-clave-larga> docker compose up --build
 ```
 
-Arranca Kafka (9092), el Registry (http://localhost:8000/health) y Central (sockets en el 7000 y panel en http://localhost:8080). Los Monitores, Engines y FO se lanzan aparte con `docker run`. En local el Registry va por HTTP; en Railway va por HTTPS.
+Arranca Kafka (9092), el Registry (http://localhost:8000/health) y Central (sockets en el 7000 y panel en http://localhost:8080). Los Monitores, Engines y FO se lanzan aparte con `docker run`. En local el Registry va por HTTP; en Railway va por HTTPS con su certificado propio.
 
 ---
 
