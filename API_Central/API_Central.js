@@ -6,6 +6,7 @@ const KAFKA_ADDR = process.env.KAFKA_ADDR || "localhost:9092";
 
 // crear la aplicación y la conexion a kafka
 const appSD = express();
+appSD.set("trust proxy", true);   // detrás del proxy de Railway: request.ip es la IP real del cliente (cabecera X-Forwarded-For)
 appSD.use(express.json());
 
 const kafka = new Kafka({
@@ -20,6 +21,8 @@ let estadoCentral = null; //guarda el último estado que ha enviado Central:
 let horaEstado = 0;       //guarda cuándo llegó ese estado, para saber si Central sigue viva.
 const clima = {};
 const mensajesClima = [];
+const errorClimaAvisado = {};     // ws_id -> último error de OpenWeather ya comunicado a WM_Central (para avisar solo cuando cambia)
+const enviandoErrorClima = new Set();   // ws_id con un aviso en camino (evita avisos repetidos mientras Kafka tarda)
 
 // enviar alertas a central
 const producer = kafka.producer();
@@ -124,12 +127,35 @@ appSD.delete("/alerts/:ws_id", async (request, response) => {
   response.status(202).end();
 });
 
+// avisa a WM_Central de que no hay clima (error de OpenWeather) o de que ya se ha recuperado.
+// Solo se envía cuando cambia la situación; si Kafka falla, se reintenta en la siguiente actualización de WM_W.
+function avisarErrorClima(ws_id, datos, ip) {
+  const error = datos.error || null;
+  const avisado = errorClimaAvisado[ws_id] || null;
+  if (error === avisado || enviandoErrorClima.has(ws_id)) {
+    return;
+  }
+  enviandoErrorClima.add(ws_id);
+  const mensaje = error
+    ? { tipo: "ERROR_CLIMA", ws_id, ciudad: datos.ciudad, error, ip }
+    : { tipo: "CLIMA_OK", ws_id, ciudad: datos.ciudad, ip };
+  enviarACentral(mensaje).then((enviado) => {
+    if (enviado) {
+      errorClimaAvisado[ws_id] = error;
+      const texto = error ? `[ERROR CLIMA] ${ws_id}: ${error}` : `[CLIMA RESTABLECIDO] ${ws_id}`;
+      mensajesClima.push(texto);
+      console.log(texto);
+    }
+  }).finally(() => enviandoErrorClima.delete(ws_id));
+}
+
 appSD.put("/weather/:ws_id", (request, response) => {
   const { ws_id } = request.params;
   if (!request.body.ciudad) {
     return response.status(400).json({ error: "Falta la ciudad" });
   }
   clima[ws_id] = request.body;
+  avisarErrorClima(ws_id, request.body, request.ip);
   response.json(clima[ws_id]);
 });
 

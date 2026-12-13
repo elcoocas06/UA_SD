@@ -192,7 +192,8 @@ def nueva_estacion(ws_id, ubicacion):
             "riego_inicio": None,
             "ultimo_data": None,     # hora del último DATA recibido
             "pendiente": None,       # START enviado y sin confirmar: (operario, hora)
-            "alerta_clima": None}    # motivo de alerta de wm_w   
+            "alerta_clima": None,    # motivo de alerta de wm_w
+            "error_clima": None}     # RELEASE 2: None, o el texto del error si WM_W no puede consultar OpenWeather
  
  
 # Al arrancar, carga de la BD las estaciones dadas de alta (con su bloqueo y revocación) y las marca DESCONECTADAS.
@@ -307,10 +308,10 @@ def enviar_lista(operador):
  
 ########## LOGICA: PETICIONES DE RIEGO ##########
  
-def denegar(operador, ws_id, motivo):
+def denegar(operador, ws_id, motivo, origen="kafka"):
     # DENIED#FO_ID#WS_ID#motivo
     avisar(operador, f"DENIED{SEP}{operador}{SEP}{ws_id}{SEP}{motivo}", f"Riego DENEGADO en {ws_id}: {motivo}")
-    auditar("RIEGO_DENEGADO", operador, "kafka", f"{ws_id}: {motivo}")
+    auditar("RIEGO_DENEGADO", operador, origen, f"{ws_id}: {motivo}")
 
     if operador == "MANUAL":
         # la petición se hizo desde el menú de la propia WS. Nadie escucha al
@@ -318,17 +319,18 @@ def denegar(operador, ws_id, motivo):
         enviar_orden(f"DENIED{SEP}{ws_id}{SEP}{motivo}")
  
  
-def tratar_peticion(operador, ws_id, duracion):
+def tratar_peticion(operador, ws_id, duracion, origen="kafka"):
     # Pasos de la mecánica de la solución: validar -> pedir autorización a la WS -> riego
+    # origen: IP desde la que el operario (WM_FO) envía la petición; "kafka" si no la ha indicado
     info(operador, ws_id, f"Petición recibida: riego durante {duracion} s")      
-    auditar("PETICION_RIEGO", operador, "kafka", f"riego en {ws_id} durante {duracion} s")
+    auditar("PETICION_RIEGO", operador, origen, f"riego en {ws_id} durante {duracion} s")
 
     # 1) ¿Operario válido?
     if operador not in OPERADORES_ESPECIALES and not operario_existe(operador):
-        denegar(operador, ws_id, "operario no registrado en CENTRAL")
+        denegar(operador, ws_id, "operario no registrado en CENTRAL", origen)
         return
     if duracion <= 0:
-        denegar(operador, ws_id, "duración no válida")
+        denegar(operador, ws_id, "duración no válida", origen)
         return
  
     # 2) ¿Existe la WS y está disponible?
@@ -348,7 +350,7 @@ def tratar_peticion(operador, ws_id, duracion):
             else:
                 ws["pendiente"] = (operador, time.time())      # reservamos la WS
     if motivo is not None:
-        denegar(operador, ws_id, motivo)
+        denegar(operador, ws_id, motivo, origen)
         return
  
     # 3) Pedimos autorización a la WS: le enviamos START. Si no puede, contestará REJECT;
@@ -617,11 +619,41 @@ def tratar_evento_cifrado(texto, reciente=True):
     marcar_legible(ws_id, "kafka")
     tratar_evento(plano, reciente)
 
+def tratar_error_clima(datos, reciente=True):
+    # {"tipo": "ERROR_CLIMA", "ws_id": ..., "ciudad": ..., "error": ...}  -> WM_W no puede consultar OpenWeather
+    # {"tipo": "CLIMA_OK", "ws_id": ...}                                    -> OpenWeather vuelve a responder
+    # No bloquea ni activa ninguna estación: solo se muestra y se audita.
+    ws_id = datos["ws_id"]
+    hay_error = datos["tipo"] == "ERROR_CLIMA"
+    error = datos.get("error", "sin detalle") if hay_error else None
+    with lock_est:
+        ws = estaciones.get(ws_id)
+        if ws is None:
+            return
+        if ws["error_clima"] == error:
+            return                      # no ha cambiado nada: no se repite el aviso
+        ws["error_clima"] = error
+    if not reciente:
+        return                          # mensaje antiguo (se relee al arrancar): solo se recupera el estado, sin avisar de nuevo
+    if hay_error:
+        log(f"[CLIMA] Imposible acceder al clima de {ws_id} ({datos.get('ciudad')}): {error}")
+        auditar("ERROR_CLIMA", "WM_W", datos.get("ip", "-"), f"{ws_id}: {error}")
+    else:
+        log(f"[CLIMA] Acceso al clima restablecido en {ws_id}")
+        auditar("CLIMA_RESTABLECIDO", "WM_W", datos.get("ip", "-"), f"{ws_id}: OpenWeather vuelve a responder")
+
 def tratar_clima(texto, reciente=True):
     # Mensajes de API_Central:  {"tipo": "ALERTA", "ws_id": "WS-01", "motivo": "helada", ...}
     #                           {"tipo": "FIN", "ws_id": "WS-01"}
+    #                           {"tipo": "ERROR_CLIMA" | "CLIMA_OK", "ws_id": "WS-01", ...}   (RELEASE 2)
     datos = json.loads(texto)
     ws_id = datos["ws_id"]
+    if datos.get("tipo") in ("ERROR_CLIMA", "CLIMA_OK"):
+        tratar_error_clima(datos, reciente)
+        return
+    if datos.get("tipo") not in ("ALERTA", "FIN"):
+        log(f"[AVISO] Mensaje de clima desconocido: {texto}")      # antes cualquier tipo desconocido se tomaba como FIN
+        return
     with lock_est:
         ws = estaciones.get(ws_id)
         if ws is None:
@@ -668,11 +700,12 @@ def tratar_evento(texto, reciente=True):
 ########## HILOS ##########
  
 def tratar_peticion_fo(texto, reciente=True):
-    # CAMBIO: peticiones de texto de los operarios (WM_FO)
-    #   REQUEST#FO_ID#WS_ID#segundos   |   LIST#FO_ID
+    #   REQUEST#FO_ID#WS_ID#segundos[#IP_del_FO]   |   LIST#FO_ID
+    #   RELEASE 2: la IP del operario es opcional (un FO antiguo no la envía) y va a la auditoría
     p = texto.split(SEP)
     if p[0] == "REQUEST":
-        tratar_peticion(p[1], p[2], int(p[3]))
+        ip_fo = p[4][:45] if len(p) > 4 and p[4] else "kafka"
+        tratar_peticion(p[1], p[2], int(p[3]), ip_fo)
     elif p[0] == "LIST":
         enviar_lista(p[1])
     else:
@@ -1063,7 +1096,7 @@ def ejecutar_accion(accion, ws_id, duracion, ubicacion=""):
         with lock_est:
             objetivos = list(estaciones.keys()) if todas else [ws_id]
         for objetivo in objetivos:
-            tratar_peticion("CENTRAL", objetivo, duracion)
+            tratar_peticion("CENTRAL", objetivo, duracion, "panel")
     elif accion in ("block", "activate"):
         bloquear = accion == "block"
         with lock_est:

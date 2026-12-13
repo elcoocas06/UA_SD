@@ -123,7 +123,7 @@ def ciclo():
             try:
                 cache[ciudad] = consultar_clima(ciudad)
             except (requests.RequestException):
-                cache[ciudad] = "conexion con OpenWeatehr no disponible"
+                cache[ciudad] = "conexion con OpenWeather no disponible"
             except ValueError as e:
                 cache[ciudad] = str(e)
 

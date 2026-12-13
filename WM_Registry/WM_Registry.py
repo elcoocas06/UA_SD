@@ -57,35 +57,39 @@
 # GET/PUT/DELETE/POST-token responden 401 {"motivo": "TOKEN_CADUCADO"} y Central deniega la autenticación.
 # ==================================================================================================
 
-import json        
-import os          
-import sqlite3
-import sys         
-import threading   
-import time  
+import json        # leer/escribir JSON en peticiones, respuestas y log
+import os          # leer variables de entorno
+import sqlite3     # base de datos local de estaciones
+import sys         # salir si falta la clave de Central
+import threading   # para los hilos 
+import time        # caducidad de tokens y retos
 import hmac        # compare_digest: comparar el token y la clave de Central sin que el tiempo de respuesta delate cuánto coinciden
 import re          # expresión regular que valida el formato del ID de la estación
 import ssl         # envolver el socket en TLS para servir HTTPS con un certificado propio (opcional)   
 import secrets     # generar el token aleatorio y criptográficamente seguro que se entrega en el alta   
 import hashlib     # SHA-256: del token solo se guarda su hash, nunca el token en claro
-import rsa_cod  # nuestro RSA: aquí solo se usa para VERIFICAR la firma con la que una estación pide un token nuevo
+import rsa_cod     # nuestro RSA: aquí solo se usa para VERIFICAR la firma con la que una estación pide un token nuevo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # servidor HTTP: el handler atiende cada petición y ThreadingHTTPServer usa un hilo por cliente
 
-DB_FILE = os.environ.get("WM_REGISTRY_DB", "registry.db")
-CLAVE_CENTRAL = os.environ.get("REGISTRY_CENTRAL_KEY", "")
-CERT = os.environ.get("REGISTRY_CERT", "")
-CLAVE_PRIVADA = os.environ.get("REGISTRY_KEY", "")
-TOKEN_TTL = int(os.environ.get("WM_TOKEN_TTL", 60))   # segundos que vale un token desde que se emite (60 s por defecto)
+# VARIABLES DE ENTORNO 
+DB_FILE = os.environ.get("WM_REGISTRY_DB", "registry.db")   # base de datos
+CLAVE_CENTRAL = os.environ.get("REGISTRY_CENTRAL_KEY", "")  # secreto compartido con central
+CERT = os.environ.get("REGISTRY_CERT", "")                        
+CLAVE_PRIVADA = os.environ.get("REGISTRY_KEY", "")          
+TOKEN_TTL = int(os.environ.get("WM_TOKEN_TTL", 60))         # segundos de caducidad de un token
 
-ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
-MAX_CUERPO = 8192                                      # bytes máximos para una petición
-SEPARADORES = "#;|"
+# REGLAS DE VALIDACION
+ID_VALIDO = re.compile(r"^[A-Za-z0-9_-]{1,32}$")        # caracteres especificos para el id
+MAX_CUERPO = 8192                                       # bytes máximos para una petición (8KB)
+SEPARADORES = "#;|"                                     # caracteres que usa central para separar campos
 
-RETO_VALIDO = 30                                       # segundos que vale un reto (nonce) para pedir un token nuevo con firma RSA
-MAX_RETOS = 1000                                       # tope de retos pendientes (evita llenar la memoria)
+# RETOS
+RETO_VALIDO = 30                                        # segundos que vale un reto (nonce) para pedir un token nuevo con firma RSA
+MAX_RETOS = 1000                                        # tope de retos pendientes (evita llenar la memoria)
+retos = {}                                              # diccionario temporal: ws_id -> (nonce, fecha de caducidad). Cada reto se usa UNA vez
 
-lock_db = threading.Lock()                             # protege el acceso a SQLite
-retos = {}                                             # ws_id -> (nonce, instante en que caduca). Cada reto se usa UNA vez
+# CERROJOS
+lock_db = threading.Lock()                              # protege el acceso a SQLite
 lock_retos = threading.Lock()
 
 
@@ -98,7 +102,7 @@ def registrar_evento(evento, ip, ws_id="-", detalle=""):
                       "ip": ip, "estacion": ws_id, "detalle": detalle}, ensure_ascii=False), flush=True)
 
 
-# Hash SHA-256 del token: en la BD solo se guarda esto, así que quien robe la BD no puede usar los tokens.
+# Hash del token: en la BD solo se guarda esto
 def hash_token(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -116,6 +120,8 @@ def texto_fecha(segundos):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(segundos))
 
 
+
+
 ########## BASE DE DATOS ##########
 
 # Ejecuta una consulta SQL; con leer=True devuelve las filas.
@@ -131,10 +137,15 @@ def db_ejecutar(sql, params=(), leer=False):
             con.close()                               
 
 
-# Crea las tablas si no existen y añade la columna de caducidad del token a una BD creada antes de que existiera.
+# Crea las tablas si no existen. Si existen, añade la columna de caducidad del token.
 def iniciar_db():
     db_ejecutar("CREATE TABLE IF NOT EXISTS estaciones "
-                "(id TEXT PRIMARY KEY, ubicacion TEXT, clave_publica TEXT, token TEXT, fecha_alta TEXT, token_expira INTEGER)")
+                "(id TEXT PRIMARY KEY, " \
+                "ubicacion TEXT, " \
+                "clave_publica TEXT, " \
+                "token TEXT, " \
+                "fecha_alta TEXT, " \
+                "token_expira INTEGER)")
     # columnas que tiene realmente la tabla (si ya existía de antes, puede no tener token_expira)
     columnas = [c[1] for c in db_ejecutar("PRAGMA table_info(estaciones)", leer=True)]
     if "token_expira" not in columnas:
@@ -142,14 +153,17 @@ def iniciar_db():
         # los tokens que ya existían empiezan a contar desde ahora
         db_ejecutar("UPDATE estaciones SET token_expira = ?", (int(time.time()) + TOKEN_TTL,))
     # Una sola fila: la clave pública de Central
-    db_ejecutar("CREATE TABLE IF NOT EXISTS central (id INTEGER PRIMARY KEY CHECK (id = 1), clave_publica TEXT)")
+    db_ejecutar("CREATE TABLE IF NOT EXISTS central "
+                "(id INTEGER PRIMARY KEY CHECK (id = 1), " \
+                "clave_publica TEXT)")
+
+
 
 
 ########## VALIDACIÓN DE CLAVES PÚBLICAS ##########
 
 # Comprueba que una clave pública {n, e} es razonable y la devuelve como texto JSON; si no vale, devuelve None.
 def normalizar_clave_publica(datos):
-    # Comprueba que es {"n": hex, "e": hex} con valores razonables y devuelve el texto JSON canónico. None si no vale.
     # (El Registry no hace cuentas con RSA: solo guarda la clave y se la entrega a quien la pida)
     try:
         # n y e llegan como texto hexadecimal: se convierten a números (falla si faltan, no son texto o no son hex)
@@ -161,6 +175,8 @@ def normalizar_clave_publica(datos):
         return None
     # texto canónico (hex en minúscula y sin ceros a la izquierda): así la misma clave se guarda siempre igual
     return json.dumps({"n": format(n, "x"), "e": format(e, "x")})
+
+
 
 
 ########## SERVIDOR HTTP ##########
@@ -240,6 +256,9 @@ class RegistryHandler(BaseHTTPRequestHandler):
     def clave_central_guardada(self):
         filas = db_ejecutar("SELECT clave_publica FROM central WHERE id = 1", leer=True)
         return json.loads(filas[0][0]) if filas else None
+
+
+
 
     #  POST
 
@@ -368,6 +387,8 @@ class RegistryHandler(BaseHTTPRequestHandler):
         registrar_evento("VERIFICACION_OK", self.ip(), ws_id)
         self.responder(200, {"id": ws_id, "ubicacion": filas[0][0], "clave_publica": json.loads(filas[0][1])})
 
+
+
     #  GET 
 
     # Reparte las consultas según la ruta: salud, clave pública de Central o datos de una estación (con token).
@@ -391,6 +412,8 @@ class RegistryHandler(BaseHTTPRequestHandler):
                 self.responder(200, {"id": ws_id, "ubicacion": fila[0], "fecha_alta": fila[2], "token_expira": texto_fecha(fila[3])})
         else:
             self.responder(404, {"error": "ruta no encontrada"})
+
+
 
     # PUT 
 
@@ -454,6 +477,8 @@ class RegistryHandler(BaseHTTPRequestHandler):
         registrar_evento("MODIFICACION", self.ip(), ws_id, ", ".join(cambios))
         self.responder(200, {"modificada": cambios})
 
+
+
     #  DELETE 
 
     # Baja de una estación: borra su registro si el token es correcto (después ya no podrá autenticarse en Central).
@@ -474,6 +499,8 @@ class RegistryHandler(BaseHTTPRequestHandler):
     # Silencia el log por defecto de http.server, porque ya registramos nosotros lo importante con registrar_evento.
     def log_message(self, *args):
         pass
+
+
 
 
 ########## MAIN ##########

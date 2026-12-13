@@ -29,7 +29,9 @@
 
 import sys
 import time
+import socket
 import threading
+import urllib.request
 from kafka import KafkaConsumer, KafkaProducer
 
 sys.stdout.reconfigure(line_buffering=True) # en Docker, cada print se muestra al momento
@@ -49,6 +51,7 @@ ANTIGUEDAD_MAXIMA = 10      # s: un mensaje más antiguo llegó mientras el FO e
 # Se rellenan en el main con los argumentos de la linea de comandos
 KAFKA_ADDR = None   # "IP:puerto" del broker 
 FO_ID = None
+IP_FO = "desconocida"   # IP de este operario: viaja en cada petición para que CENTRAL la anote en la auditoría
 consumer = None
 
 #################### ESTADO DEL SERVICIO EN CURSO #################### 
@@ -62,6 +65,31 @@ escuchando = threading.Event()              # se activa cuando el consumidor de 
 
 producer = None     # productor kafka (sse crea en el primer envío)
 kafka_ok = True     # para mostrar el error de conexión solo una vez
+
+#################### IP DEL OPERARIO #################### 
+
+def obtener_ip():
+    # Devuelve la IP pública de este equipo (la que ve Internet) si se puede consultar;
+    # si no, la IP local (dentro de Docker es la del contenedor). Nunca falla.
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=2) as r:
+            ip = r.read().decode().strip()
+        socket.inet_aton(ip)                      # comprueba que es una IPv4 válida
+        return ip
+    except Exception:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 9))                 # UDP: no envía nada, solo hace que el sistema elija la interfaz de salida
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        pass
+    try:
+        return socket.gethostbyname(socket.gethostname())
+    except Exception:
+        return "desconocida"
 
 #################### KAFKA: PETICIONES HACIA CENTRAL #################### 
 
@@ -198,7 +226,7 @@ def solicitar_servicio(ws,segundos):
         ultimo_mensaje = time.time()
     servicio_terminado.clear()
     print(f"\n[SERVICIO] Solicitando riego en {ws} durante {segundos} s")
-    if not enviar(f"REQUEST{SEP}{FO_ID}{SEP}{ws}{SEP}{segundos}"):
+    if not enviar(f"REQUEST{SEP}{FO_ID}{SEP}{ws}{SEP}{segundos}{SEP}{IP_FO}"):
         print("[SERVICIO] No se ha podido enviar la petición")
     else:
         limite = time.time() + segundos + MARGEN_FIN    # tiempo maximo esperando el resumen
@@ -289,7 +317,8 @@ if len(sys.argv) not in (4,5):
     sys.exit(1)
 KAFKA_ADDR = f"{sys.argv[1]}:{sys.argv[2]}"
 FO_ID = sys.argv[3]
-print(f"Operario: {FO_ID}")
+IP_FO = obtener_ip()
+print(f"Operario: {FO_ID} (IP {IP_FO})")
 
 threading.Thread(target=hilo_notificaciones, daemon=True).start()
 print("Conectando con el broker Kafka")
