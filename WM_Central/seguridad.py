@@ -180,7 +180,7 @@ class GestorClaves:
                                           headers={"Content-Type": "application/json",
                                                    "X-Central-Key": self.clave_central})
         try:
-            contexto = ssl.create_default_context()  # valida el certificado del Registry (HTTPS)
+            contexto = ssl.create_default_context(cadata=os.environ.get("WM_CA_PEM") or None)  # valida el certificado del Registry (HTTPS); WM_CA_PEM = certificado propio
             with urllib.request.urlopen(peticion, timeout=TIMEOUT_REGISTRY, context=contexto) as r:
                 return r.status, json.loads(r.read().decode() or "{}")
         # el Registry contestó con un error HTTP (404, 403...): se devuelve el código para que quien llama decida
