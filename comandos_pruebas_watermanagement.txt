@@ -1,52 +1,173 @@
-Comandos
-Ordenador del Operator 1:
-docker run -it --name fo01 elcoocas06/ua_sd:fo WM_FO.py reseau.proxy.rlwy.net 39284 FO-01
+COMANDOS DE DESPLIEGUE Y PRUEBAS - WaterManagement (Release 2)
+=================================================================
 
-Ordenador del Operator 2:
-docker run -it --name fo02 elcoocas06/ua_sd:fo WM_FO.py reseau.proxy.rlwy.net 39284 FO-02
+ESCENARIO (el de la guía de corrección)
+  NUBE (Railway) .... Kafka, WM_Central, WM_Registry, API_Central y Front (ya desplegados y "Online")
+  PC 1 .............. WM_FO (operarios) y WM_W (clima)
+  PC 2 .............. WM_WS_M (Monitor) y WM_WS_E (Engine) de cada estación
+  Todo con Docker. No se usa ningún IDE.
 
-Ordenador del Operator 3:
-docker run -it --name fo03 elcoocas06/ua_sd:fo WM_FO.py reseau.proxy.rlwy.net 39284 FO-03
+DIRECCIONES DEL DESPLIEGUE
+  Kafka (TCP) ........ reseau.proxy.rlwy.net 39284
+  Central (sockets) .. altaria.proxy.rlwy.net 26959
+  Registry (HTTPS) ... https://wmregistry-production-c565aad9.up.railway.app
+  API_Central ........ https://apicentral-production-25063781.up.railway.app
+  Front .............. https://front-production-6af225b5.up.railway.app
+  Panel de Central ... https://wmcentral-production-d072.up.railway.app   (auditoría: /auditoria)
 
-Ordenador del Operator 4:
-docker run -it --name fo04 elcoocas06/ua_sd:fo WM_FO.py reseau.proxy.rlwy.net 39284 FO-04
-
-
-### Estación 1 — Ordenador 1 ### 
-docker network create wm-network
-
-Monitor:
-docker run -d --name ws01-monitor --network wm-network -p 7001:7001 elcoocas06/ua_sd:ws WM_WS_M.py 7001 altaria.proxy.rlwy.net 26959 WS-01 "River Park"
-
-Engine:
-docker run -it --name ws01-engine --network wm-network elcoocas06/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws01-monitor 7001
-
-
-### Estación 2  — Ordenador 2 ### 
-docker network create wm-network
-
-Monitor:
-docker run -d --name ws02-monitor --network wm-network -p 7002:7002 elcoocas06/ua_sd:ws WM_WS_M.py 7002 altaria.proxy.rlwy.net 26959 WS-02 "Central Park"
-
-Engine:
-docker run -it --name ws02-engine --network wm-network elcoocas06/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws02-monitor 7002
+IMÁGENES (Docker Hub)
+  javierr11/ua_sd:fo   WM_FO
+  javierr11/ua_sd:w    WM_W
+  javierr11/ua_sd:ws   WM_WS_M y WM_WS_E (la misma imagen; se elige el programa en el comando)
 
 
-### Estación 3 — Ordenador 3 ### 
-docker network create wm-network
+-----------------------------------------------------------------
+0. ANTES DE EMPEZAR
+-----------------------------------------------------------------
+Descargar las imágenes:
+  docker pull javierr11/ua_sd:fo
+  docker pull javierr11/ua_sd:w
+  docker pull javierr11/ua_sd:ws
 
-Monitor:
-docker run -d --name ws03-monitor --network wm-network -p 7003:7003 elcoocas06/ua_sd:ws WM_WS_M.py 7003 altaria.proxy.rlwy.net 26959 WS-03 "Riverside Gardens"
-
-Engine:
-docker run -it --name ws03-engine --network wm-network elcoocas06/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws03-monitor 7003
+Ver el panel de Central y el Front en el navegador (deben cargar):
+  https://wmcentral-production-d072.up.railway.app
+  https://front-production-6af225b5.up.railway.app
 
 
-### Estación 4 — Ordenador 4 ### 
-docker network create wm-network
+-----------------------------------------------------------------
+1. PC 1 - OPERARIOS (WM_FO)
+-----------------------------------------------------------------
+Argumentos:  <KafkaIP> <KafkaPuerto> <ID_Operario> [fichero_de_servicios]
+La imagen ya ejecuta "python WM_FO.py": NO se añade WM_FO.py en el comando.
 
-Monitor:
-docker run -d --name ws04-monitor --network wm-network -p 7004:7004 elcoocas06/ua_sd:ws WM_WS_M.py 7004 altaria.proxy.rlwy.net 26959 WS-04 "North Roundabout"
+Operario 1 (una terminal):
+  docker run -it --rm --name fo01 javierr11/ua_sd:fo reseau.proxy.rlwy.net 39284 FO-01
 
-Engine:
-docker run -it --name ws04-engine --network wm-network elcoocas06/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws04-monitor 7004
+Operario 2:
+  docker run -it --rm --name fo02 javierr11/ua_sd:fo reseau.proxy.rlwy.net 39284 FO-02
+
+Operario 3:
+  docker run -it --rm --name fo03 javierr11/ua_sd:fo reseau.proxy.rlwy.net 39284 FO-03
+
+Operario 4:
+  docker run -it --rm --name fo04 javierr11/ua_sd:fo reseau.proxy.rlwy.net 39284 FO-04
+
+Modo automático (lee los riegos de un fichero de la imagen; formato ESTACION#segundos):
+  docker run -it --rm --name fo01 javierr11/ua_sd:fo reseau.proxy.rlwy.net 39284 FO-01 servicios/servicios.txt
+  (también se puede elegir la opción 2 del menú y escribir la ruta servicios/servicios.txt)
+
+Menú del FO:  1) Solicitar riego   2) Ejecutar fichero de servicios   3) Ver estaciones
+
+
+-----------------------------------------------------------------
+2. PC 1 - OFICINA METEOROLÓGICA (WM_W)
+-----------------------------------------------------------------
+Primero se guarda la API key en la terminal (NO en el comando ni en el repositorio):
+  Linux / macOS (bash):   export OPENWEATHER_API_KEY=<tu_api_key>
+  Windows (PowerShell):   $env:OPENWEATHER_API_KEY="<tu_api_key>"
+
+Después se lanza (el -e sin valor copia la variable de la terminal al contenedor):
+  docker run -it --rm --name wm_w -e OPENWEATHER_API_KEY javierr11/ua_sd:w https://apicentral-production-25063781.up.railway.app
+
+Menú de WM_W:  1) Ver ciudades   2) Cambiar/añadir ciudad de una WS   3) Quitar WS   4) Ver alertas
+Ciudades de partida (fichero de la imagen):  WS-01 Alicante, WS-02 Madrid, WS-03 Kiev, WS-04 Helsinki
+Cambiar una ciudad (opción 2) se aplica en el siguiente ciclo (4 s), sin reiniciar nada.
+
+Probar una alerta de helada y su cancelación:
+  - Opción 2: poner una ciudad con menos de 0 ºC (por ejemplo Helsinki) en una WS.
+    La estación pasa a FUERA DE SERVICIO (si estaba regando, termina el riego y después se bloquea).
+  - Opción 2: volver a poner una ciudad templada (por ejemplo Alicante).
+    Se cancela la alerta y la estación vuelve a DISPONIBLE.
+
+
+-----------------------------------------------------------------
+3. PC 2 - ESTACIONES DE RIEGO (WM_WS_M + WM_WS_E)
+-----------------------------------------------------------------
+Una sola vez en el PC 2:
+  docker network create wm-network
+
+Por cada estación hacen falta DOS terminales y se lanzan en este orden: primero el Monitor y después el Engine.
+El volumen wm_datos_wsNN guarda las claves RSA del Monitor y el fichero de riego del Engine:
+si el contenedor se cierra o se mata, al relanzarlo con el mismo volumen todo se recupera.
+
+Argumentos del Monitor:  <PuertoEngine> <CentralIP> <CentralPuerto> <ID_WS> [Ubicacion] [URL_Registry]
+Argumentos del Engine:   <KafkaIP> <KafkaPuerto> <NombreMonitor> <PuertoEngine>
+
+--- Estación 1 (WS-01) ---
+Terminal A - Monitor:
+  docker run -it --rm --name ws01-monitor --network wm-network -p 7001:7001 -v wm_datos_ws01:/app/datos javierr11/ua_sd:ws WM_WS_M.py 7001 altaria.proxy.rlwy.net 26959 WS-01 "River Park" https://wmregistry-production-c565aad9.up.railway.app
+Terminal B - Engine:
+  docker run -it --rm --name ws01-engine --network wm-network -v wm_datos_ws01:/app/datos javierr11/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws01-monitor 7001
+
+--- Estación 2 (WS-02) ---
+Terminal A - Monitor:
+  docker run -it --rm --name ws02-monitor --network wm-network -p 7002:7002 -v wm_datos_ws02:/app/datos javierr11/ua_sd:ws WM_WS_M.py 7002 altaria.proxy.rlwy.net 26959 WS-02 "Central Park" https://wmregistry-production-c565aad9.up.railway.app
+Terminal B - Engine:
+  docker run -it --rm --name ws02-engine --network wm-network -v wm_datos_ws02:/app/datos javierr11/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws02-monitor 7002
+
+--- Estación 3 (WS-03) ---
+Terminal A - Monitor:
+  docker run -it --rm --name ws03-monitor --network wm-network -p 7003:7003 -v wm_datos_ws03:/app/datos javierr11/ua_sd:ws WM_WS_M.py 7003 altaria.proxy.rlwy.net 26959 WS-03 "Riverside Gardens" https://wmregistry-production-c565aad9.up.railway.app
+Terminal B - Engine:
+  docker run -it --rm --name ws03-engine --network wm-network -v wm_datos_ws03:/app/datos javierr11/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws03-monitor 7003
+
+--- Estación 4 (WS-04) ---
+Terminal A - Monitor:
+  docker run -it --rm --name ws04-monitor --network wm-network -p 7004:7004 -v wm_datos_ws04:/app/datos javierr11/ua_sd:ws WM_WS_M.py 7004 altaria.proxy.rlwy.net 26959 WS-04 "North Roundabout" https://wmregistry-production-c565aad9.up.railway.app
+Terminal B - Engine:
+  docker run -it --rm --name ws04-engine --network wm-network -v wm_datos_ws04:/app/datos javierr11/ua_sd:ws WM_WS_E.py reseau.proxy.rlwy.net 39284 ws04-monitor 7004
+
+PRIMERA VEZ DE UNA ESTACIÓN (menú del Monitor):
+  1) Registrarse en el Registry   -> genera sus claves RSA y la da de alta (hace falta el 6.º argumento, la URL del Registry)
+  2) Autenticarse en Central      -> recibe su clave de cifrado; el Engine la recibe del Monitor y la estación pasa a DISPONIBLE
+Las veces siguientes (con el mismo volumen) el Monitor se autentica solo al arrancar.
+El Monitor debe lanzarse con -it: sin teclado el menú se desactiva y no se puede registrar la estación.
+
+Menú del Monitor:  1) Registrarse   2) Autenticarse (clave nueva)   3) Darse de baja   4) Ver estado   5) Renovar claves RSA   0) Salir
+Menú del Engine:   1) Solicitar riego   2) Finalizar riego   3) Simular/resolver fuga   4) Ver estado   5) [PRUEBA] Alterar/restaurar la clave
+
+
+-----------------------------------------------------------------
+4. COMPROBACIONES DURANTE LA CORRECCIÓN
+-----------------------------------------------------------------
+  - Panel de Central: estaciones con su estado, botones de riego/parada/bloqueo, "Restaurar claves" y enlace "Ver auditoría".
+  - Auditoría (texto): https://wmcentral-production-d072.up.railway.app/auditoria
+  - Front (varios navegadores a la vez): estaciones, riegos, clima, alertas, operarios y mensajes.
+  - API_Central (JSON): .../estaciones   .../riegos   .../operarios   .../mensajes   .../weather
+      base: https://apicentral-production-25063781.up.railway.app
+  - Registry (API REST): https://wmregistry-production-c565aad9.up.railway.app/health
+  - Contenedores en marcha:  docker ps
+  - Logs de un contenedor:   docker logs <nombre>      (por ejemplo: docker logs ws01-monitor)
+
+-----------------------------------------------------------------
+5. PRUEBAS DE CAÍDA (resiliencia)
+-----------------------------------------------------------------
+Cada módulo se mata de golpe con "docker kill" y se vuelve a lanzar con el MISMO comando de las secciones 1-3.
+(Los contenedores usan --rm, así que al matarlos desaparecen y el nombre queda libre para relanzarlos.)
+Lo que sigue es lo que debe ocurrir según el diseño; anotar aquí el resultado real de cada prueba.
+
+  docker kill fo01             -> FO: relanzar con el mismo ID (FO-01); recupera el resultado del servicio anterior.
+  docker kill ws01-engine      -> Engine: relanzar; el riego en curso se recupera de su fichero.
+  docker kill ws01-monitor     -> Monitor: relanzar con el mismo volumen; se autentica solo.
+  docker kill wm_w             -> WM_W: relanzar; el riego en curso no se ve afectado.
+
+Módulos de la nube (Railway, desde su panel: Restart / Stop):
+  - WM_Central caída: el Monitor muestra "Imposible conectar con WM_Central" y se reconecta solo al volver.
+  - WM_Registry caído: las estaciones ya autenticadas siguen; se muestra "WM_Registry no responde" al registrar o renovar.
+  - API_Central o Front caídos: el riego continúa; el Front muestra el error de forma controlada.
+
+
+-----------------------------------------------------------------
+6. LIMPIEZA ENTRE PRUEBAS
+-----------------------------------------------------------------
+Parar y borrar contenedores (ejemplo de la estación 1):
+  docker rm -f ws01-monitor ws01-engine
+
+OJO con los volúmenes: wm_datos_wsNN guarda las claves RSA de la estación.
+Si se borra el volumen SIN dar de baja antes la estación, el Registry sigue teniendo ese ID y
+no se puede volver a registrar (responde que ya existe).
+Orden correcto para empezar de cero una estación:
+  1. En su Monitor: opción 3 (Darse de baja).
+  2. docker rm -f ws01-monitor ws01-engine
+  3. docker volume rm wm_datos_ws01
+Para empezar de cero TODO el sistema (después de la corrección): vaciar también el volumen del Registry en Railway.
