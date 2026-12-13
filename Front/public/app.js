@@ -1,6 +1,7 @@
 // Colores de cada estado (clases del <style> de index.html)
 const COLORES = { "DISPONIBLE": "verde", "REGANDO": "verde", "FUGA": "rojo",
-                  "FUERA DE SERVICIO": "naranja", "DESCONECTADA": "gris" };
+                  "FUERA DE SERVICIO": "naranja", "DESCONECTADA": "gris",
+                  "Mensajes no comprensibles": "rojo", "Claves revocadas": "naranja" };
 
 // Pide un recurso a API_Central (a través del servidor del Front)
 async function pedir(recurso) {
@@ -34,6 +35,13 @@ function textoClima(c) {
   return `${c.ciudad}: ${Number(c.temp).toFixed(1)} C`;
 }
 
+function textoSeguridad(ws) {
+  if (ws.revocada) { return "Claves revocadas";}
+  if (ws.incidencia) { return "Mensajes no comprensibles";}
+  if (ws.conectado) { return "Autenticada (token válido)";}
+  return "No autenticada"
+}
+
 async function actualizar() {
   const errores = [];
 
@@ -47,7 +55,7 @@ async function actualizar() {
   try {
     const estaciones = await pedir("estaciones");
     rellenar("estaciones", estaciones.map((ws) => [
-      ws.id, ws.ubicacion, ws.estado,
+      ws.id, ws.ubicacion, ws.estado, textoSeguridad(ws),
       ws.estado === "REGANDO" ? ws.caudal : "-",
       ws.estado === "REGANDO" ? ws.volumen : "-",
       ws.estado === "REGANDO" ? ws.operario : "-",
