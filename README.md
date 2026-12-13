@@ -134,7 +134,7 @@ Cada servicio se construye desde su carpeta (Root Directory) con su `Dockerfile`
 | | `WM_AUDIT` | junto a la BD | Ruta del registro de auditoría |
 | API_Central | `KAFKA_ADDR`, `PORT` | `localhost:9092`, 3000 | Broker de Kafka y puerto |
 | Front | `API_CENTRAL`, `PORT` | `http://localhost:3000`, 8080 | URL de API_Central y puerto |
-| WM_W | `OPENWEATHER_API_KEY` | (obligatoria) | API key de OpenWeather (se pasa con `-e`) |
+| WM_W | `config/api_key.txt` | (obligatoria) | API key de OpenWeather en un fichero; se lee en cada ciclo y se monta con `-v` |
 | WM_WS_M | `WM_REGISTRY_URL` | vacío | URL del Registry (alternativa al 6.º argumento) |
 | WM_WS_M y WM_WS_E | `WM_DATOS` | `/app/datos` | Carpeta de claves RSA y del fichero de riego (se monta un volumen) |
 
@@ -154,7 +154,7 @@ Resumen de la secuencia:
 1. `docker pull` de las imágenes `fo`, `w` y `ws`.
 2. Lanzar el Monitor de cada estación (terminal con `-it`) y, en su menú, **1) Registrarse** y **2) Autenticarse**. En las veces siguientes se autentica solo.
 3. Lanzar el Engine de cada estación.
-4. Lanzar WM_W (con la API key en una variable de entorno) y los operarios (WM_FO).
+4. Lanzar WM_W (con la API key en el fichero `config/api_key.txt`, montado con `-v`) y los operarios (WM_FO).
 5. Seguir el sistema en el panel de Central, en su auditoría (`/auditoria`) y en el Front.
 
 ### Cambiar las ciudades sin reiniciar
